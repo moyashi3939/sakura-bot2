@@ -472,15 +472,15 @@ class IndependentVoiceLevelCog(commands.Cog):
         embed.description = "\n".join(lines)
         await interaction.followup.send(embed=embed)
 
-    @app_commands.command(
-        name="sync_vc_beginner_roles",
-        description="いずれかのVCランクロールを未所有のユーザーに初期ロール（Voice Novice）を一括付与します（管理者専用）",
+@app_commands.command(
+        name="sync_vc_roles",
+        description="全メンバーのVCレベルに応じたランクロールを一括付与・同期します（管理者・オーナー専用）",
     )
-    @app_commands.guild_only()
-    @admin_or_owner()
-    async def sync_vc_beginner_roles(self, interaction: discord.Interaction):
+@app_commands.guild_only()
+@admin_or_owner()
+async def sync_vc_roles(self, interaction: discord.Interaction):
         guild = interaction.guild
-        if not guild:
+        if not guild or not self.db_pool:
             await interaction.response.send_message(
                 "このコマンドはサーバー内でのみ使用できます。", ephemeral=True
             )
@@ -495,27 +495,29 @@ class IndependentVoiceLevelCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        target_role_name = "🎙️🌱 Voice Novice (ビギナー)"
-        beginner_role = discord.utils.get(guild.roles, name=target_role_name)
+        # 不足しているVCランクロールがあれば一括作成
+        await self.ensure_vc_roles(guild)
 
-        if not beginner_role:
-            try:
-                beginner_role = await guild.create_role(
-                    name=target_role_name,
-                    color=discord.Color.from_rgb(50, 205, 50),
-                    reason="VC初期ロールの自動生成",
-                )
-            except discord.Forbidden:
-                await interaction.followup.send(
-                    f"❌ ロール `{target_role_name}` が存在せず、作成権限もありません。"
-                )
-                return
+        # DBから全ユーザーのレベルを取得
+        async with self.db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT user_id, vc_xp, vc_level
+                FROM vc_user_levels
+                WHERE guild_id = $1
+                """,
+                guild.id,
+            )
+
+        user_level_map: dict[int, int] = {
+            row["user_id"]: (row["vc_level"] or self._calc_level(row["vc_xp"] or 0))
+            for row in rows
+        }
 
         all_vc_role_names = {r_name for r_name, _ in VC_RANKS.values()}
-
-        added_count = 0
-        already_has_novice_count = 0
-        has_higher_rank_count = 0
+        role_by_name = {
+            role.name: role for role in guild.roles if role.name in all_vc_role_names
+        }
 
         members = list(guild.members)
         if guild.member_count and len(members) < guild.member_count:
@@ -524,42 +526,73 @@ class IndependentVoiceLevelCog(commands.Cog):
             except Exception:
                 pass
 
+        added_count = 0
+        updated_count = 0
+        already_synced_count = 0
+        failed_count = 0
+
         for member in members:
             if member.bot:
                 continue
 
-            user_vc_roles = [
-                role.name for role in member.roles if role.name in all_vc_role_names
-            ]
+            # DB未登録の人は Lv.1 (Voice Novice) として扱う
+            level = user_level_map.get(member.id, 1)
+            target_rank_name, _ = self._get_vc_rank(level)
+            target_role = role_by_name.get(target_rank_name)
 
-            if user_vc_roles:
-                if target_role_name in user_vc_roles:
-                    already_has_novice_count += 1
-                else:
-                    has_higher_rank_count += 1
+            if not target_role:
+                failed_count += 1
+                continue
+
+            roles_to_remove = [
+                role
+                for role in member.roles
+                if role.name in all_vc_role_names and role.name != target_rank_name
+            ]
+            needs_add = target_role not in member.roles
+
+            if not roles_to_remove and not needs_add:
+                already_synced_count += 1
                 continue
 
             try:
-                await member.add_roles(beginner_role, reason="VC初期ロールの一括付与")
-                added_count += 1
+                if roles_to_remove:
+                    await member.remove_roles(
+                        *roles_to_remove,
+                        reason="VCランクロール一括同期に伴う旧ランク削除",
+                    )
+                if needs_add:
+                    await member.add_roles(
+                        target_role,
+                        reason="VCランクロール一括同期に伴う付与",
+                    )
+
+                if roles_to_remove:
+                    updated_count += 1
+                else:
+                    added_count += 1
+
                 await asyncio.sleep(0.3)
             except Exception as e:
-                logger.error(f"[{guild.name}] {member.display_name} へのVC初期ロール付与失敗: {e}")
+                logger.error(f"[{guild.name}] {member.display_name} へのVCランク付与失敗: {e}")
+                failed_count += 1
 
         await interaction.followup.send(
-            f"✅ **VC初期ロールの一括付与が完了しました！**\n"
+            f"✅ **VCランクロールの一括付与・同期が完了しました！**\n"
             f"・新規付与: **{added_count} 人**\n"
-            f"・既に Novice 所有済み: **{already_has_novice_count} 人**\n"
-            f"・上位のVCランクを所有（除外）: **{has_higher_rank_count} 人**"
+            f"・ランク付け替え: **{updated_count} 人**\n"
+            f"・既に適切なランクを所有済み: **{already_synced_count} 人**\n"
+            f"・失敗: **{failed_count} 人**",
+            ephemeral=True,
         )
 
-    @app_commands.command(
+@app_commands.command(
         name="create_vc_roles",
         description="未作成のVCランクロールを一括作成します（管理者・オーナー専用）",
     )
-    @app_commands.guild_only()
-    @admin_or_owner()
-    async def create_vc_roles(self, interaction: discord.Interaction):
+@app_commands.guild_only()
+@admin_or_owner()
+async def create_vc_roles(self, interaction: discord.Interaction):
         guild = interaction.guild
         if not guild:
             await interaction.response.send_message(
@@ -623,25 +656,25 @@ class IndependentVoiceLevelCog(commands.Cog):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @app_commands.command(
+@app_commands.command(
         name="vcxp",
         description="ユーザーのVC XPを増減または設定します（管理者・オーナー専用）",
     )
-    @app_commands.guild_only()
-    @admin_or_owner()
-    @app_commands.describe(
+@app_commands.guild_only()
+@admin_or_owner()
+@app_commands.describe(
         target="対象ユーザー",
         amount="増減するXP（例: 100 で加算、-50 で減算）",
         mode="delta: 増減（デフォルト） / set: 指定値に設定",
         notify="レベルアップ・ロール変更時に通知やロール更新を行うか（デフォルト: True）",
     )
-    @app_commands.choices(
+@app_commands.choices(
         mode=[
             app_commands.Choice(name="増減する (delta)", value="delta"),
             app_commands.Choice(name="値を指定する (set)", value="set"),
         ]
     )
-    async def vcxp(
+async def vcxp(
         self,
         interaction: discord.Interaction,
         target: discord.Member,
