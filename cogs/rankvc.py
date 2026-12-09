@@ -492,7 +492,199 @@ class IndependentVoiceLevelCog(commands.Cog):
             f"・上位のVCランクを所有（除外）: **{has_higher_rank_count} 人**"
         )
 
+@app_commands.command(
+        name="create_vc_roles",
+        description="未作成のVCランクロールを一括作成します（管理者・オーナー専用）",
+    )
+@app_commands.guild_only()
+@admin_or_owner()
+async def create_vc_roles(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild:
+            await interaction.response.send_message(
+                "サーバー内で実行してください。", ephemeral=True
+            )
+            return
 
+        if not guild.me.guild_permissions.manage_roles:
+            await interaction.response.send_message(
+                "❌ ボットに「ロールの管理 (Manage Roles)」権限がありません。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        existing_role_names = {role.name for role in guild.roles}
+        created_roles: list[str] = []
+        already_exists: list[str] = []
+        failed_roles: list[str] = []
+
+        # 低いランク順（1 -> 50 -> 150 -> 300 -> 500）で作るとロール階層も見やすい
+        for _, (role_name, color) in sorted(VC_RANKS.items(), key=lambda x: x[0]):
+            if role_name in existing_role_names:
+                already_exists.append(role_name)
+                continue
+
+            try:
+                await guild.create_role(
+                    name=role_name,
+                    color=color,
+                    reason="VCレベルシステム用ロールの作成（管理者コマンド）",
+                )
+                created_roles.append(role_name)
+                await asyncio.sleep(0.25)
+            except discord.Forbidden:
+                failed_roles.append(f"{role_name}（権限不足）")
+            except Exception as e:
+                logger.error(f"[{guild.name}] VCロール作成エラー ({role_name}): {e}")
+                failed_roles.append(f"{role_name}（エラー）")
+
+        embed = discord.Embed(
+            title="🎙️ VCランクロール作成結果",
+            color=discord.Color.green() if not failed_roles else discord.Color.orange(),
+        )
+        embed.add_field(
+            name=f"✅ 新規作成 ({len(created_roles)})",
+            value="\n".join(f"・{r}" for r in created_roles) if created_roles else "なし",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"ℹ️ 作成済み ({len(already_exists)})",
+            value="\n".join(f"・{r}" for r in already_exists) if already_exists else "なし",
+            inline=False,
+        )
+        if failed_roles:
+            embed.add_field(
+                name=f"❌ 失敗 ({len(failed_roles)})",
+                value="\n".join(f"・{r}" for r in failed_roles),
+                inline=False,
+            )
+
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+@app_commands.command(
+        name="vcxp",
+        description="ユーザーのVC XPを増減または設定します（管理者・オーナー専用）",
+    )
+@app_commands.guild_only()
+@admin_or_owner()
+@app_commands.describe(
+        target="対象ユーザー",
+        amount="増減するXP（例: 100 で加算、-50 で減算）",
+        mode="delta: 増減（デフォルト） / set: 指定値に設定",
+        notify="レベルアップ・ロール変更時に通知やロール更新を行うか（デフォルト: True）",
+    )
+@app_commands.choices(
+        mode=[
+            app_commands.Choice(name="増減する (delta)", value="delta"),
+            app_commands.Choice(name="値を指定する (set)", value="set"),
+        ]
+    )
+async def vcxp(
+        self,
+        interaction: discord.Interaction,
+        target: discord.Member,
+        amount: int,
+        mode: str = "delta",
+        notify: bool = True,
+    ):
+        guild = interaction.guild
+        if not guild or not self.db_pool:
+            await interaction.response.send_message(
+                "サーバー内で実行してください。", ephemeral=True
+            )
+            return
+
+        if target.bot:
+            await interaction.response.send_message(
+                "BotのVC XPは変更できません。", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        async with self.db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT vc_xp, vc_level FROM vc_user_levels
+                WHERE guild_id = $1 AND user_id = $2
+                """,
+                guild.id,
+                target.id,
+            )
+
+            old_xp = row["vc_xp"] if row else 0
+            old_level = row["vc_level"] if row else 1
+
+            if mode == "set":
+                new_xp = max(0, amount)
+            else:
+                new_xp = max(0, old_xp + amount)
+
+            new_level = self._calc_level(new_xp)
+
+            await conn.execute(
+                """
+                INSERT INTO vc_user_levels (guild_id, user_id, vc_xp, vc_level, last_active_at)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (guild_id, user_id)
+                DO UPDATE SET
+                    vc_xp = EXCLUDED.vc_xp,
+                    vc_level = EXCLUDED.vc_level,
+                    last_active_at = EXCLUDED.last_active_at
+                """,
+                guild.id,
+                target.id,
+                new_xp,
+                new_level,
+                datetime.now(timezone.utc),
+            )
+
+        diff_xp = new_xp - old_xp
+        rank_name, _ = self._get_vc_rank(new_level)
+        old_rank_name, _ = self._get_vc_rank(old_level)
+
+        role_updated = False
+        if notify:
+            role_updated = await self.update_user_vc_roles(target, new_level)
+
+            if new_level > old_level:
+                text_channel = await self.get_notification_channel(guild, None, kind="levelup")
+                if text_channel:
+                    try:
+                        await text_channel.send(
+                            f"🔊🎉 {target.mention} が **VC Lv.{new_level}** にレベルアップ！\n"
+                            f"現在のVCランク: **{rank_name}**",
+                            allowed_mentions=discord.AllowedMentions(users=False),
+                        )
+                    except Exception:
+                        pass
+
+                if old_rank_name != rank_name or role_updated:
+                    rank_channel = await self.get_notification_channel(guild, None, kind="rankup")
+                    if rank_channel:
+                        embed = discord.Embed(
+                            title="👑 VC RANK UP!",
+                            description=f"{target.mention} が新しいVCランク **【{rank_name}】** に昇格しました！",
+                            color=discord.Color.purple(),
+                        )
+                        try:
+                            await rank_channel.send(
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=False),
+                            )
+                        except Exception:
+                            pass
+
+        sign = "+" if diff_xp >= 0 else ""
+        await interaction.followup.send(
+            f"✅ **{target.display_name}** のVC XPを更新しました。\n"
+            f"・XP: `{old_xp}` → **`{new_xp}`** (`{sign}{diff_xp}`)\n"
+            f"・レベル: `Lv.{old_level}` → **`Lv.{new_level}`**\n"
+            f"・ランク: `{old_rank_name}` → **`{rank_name}`**",
+            ephemeral=True,
+        )
 
 async def setup(bot: commands.Bot):
-    await bot.add_cog(IndependentVoiceLevelCog(bot))
+    await bot.add_cog(IndependentVoiceLevelCog(bot))
