@@ -1,7 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
-import os
 import random
 from typing import TYPE_CHECKING, Optional
 
@@ -51,7 +50,7 @@ class IndependentVoiceLevelCog(commands.Cog):
                     last_active_at TIMESTAMP WITH TIME ZONE,
                     PRIMARY KEY (guild_id, user_id)
                 );
-            """
+                """
             )
 
         # 起動時にすでにVCにいるユーザーをトラッキング開始
@@ -62,10 +61,11 @@ class IndependentVoiceLevelCog(commands.Cog):
                 for member in vc.members:
                     if member.bot:
                         continue
-                    if len(vc.members) == 1 or member.voice.self_deaf or member.voice.deaf:
+                    if not member.voice or len(vc.members) == 1 or member.voice.self_deaf or member.voice.deaf:
                         continue
                     self.active_vc_sessions[(guild.id, member.id)] = now
 
+        self._roles_ensured = True
         self.save_vc_progress.start()
         logger.info("[IndependentVoiceLevelCog] 初期化が完了しました。")
 
@@ -76,21 +76,22 @@ class IndependentVoiceLevelCog(commands.Cog):
         # 共有プールなのでここでは閉じない
 
     def _calc_level(self, xp: int) -> int:
-        return int((xp / 60) ** (1 / 1.4)) + 1
+        safe_xp = max(0, xp)
+        return int((safe_xp / 60) ** (1 / 1.4)) + 1
 
     def _get_vc_rank(self, level: int) -> tuple[str, discord.Color]:
-        for req_lvl, (r_name, r_color) in VC_RANKS.items():
+        for req_lvl in sorted(VC_RANKS.keys(), reverse=True):
             if level >= req_lvl:
-                return r_name, r_color
+                return VC_RANKS[req_lvl]
         return "🎙️🌱 Voice Novice (ビギナー)", discord.Color.from_rgb(50, 205, 50)
 
     async def ensure_vc_roles(self, guild: discord.Guild):
         """サーバー内に必要なVCランクロールが存在しなければ自動作成する"""
-        if not guild.me.guild_permissions.manage_roles:
+        if not guild.me or not guild.me.guild_permissions.manage_roles:
             return
 
         existing_role_names = {role.name for role in guild.roles}
-        for _, (role_name, color) in VC_RANKS.items():
+        for _, (role_name, color) in sorted(VC_RANKS.items(), key=lambda x: x[0]):
             if role_name not in existing_role_names:
                 try:
                     await guild.create_role(
@@ -104,7 +105,7 @@ class IndependentVoiceLevelCog(commands.Cog):
     async def update_user_vc_roles(self, member: discord.Member, new_level: int) -> bool:
         """レベルに応じてVCランクロールを自動付与・付け替え"""
         guild = member.guild
-        if not guild.me.guild_permissions.manage_roles:
+        if not guild.me or not guild.me.guild_permissions.manage_roles:
             return False
 
         target_rank_name, _ = self._get_vc_rank(new_level)
@@ -112,16 +113,17 @@ class IndependentVoiceLevelCog(commands.Cog):
         target_role = discord.utils.get(guild.roles, name=target_rank_name)
 
         roles_to_remove = [
-            role for role in member.roles
+            role
+            for role in member.roles
             if role.name in all_rank_names and role.name != target_rank_name
         ]
 
         is_rank_changed = False
         try:
             if roles_to_remove:
-                await member.remove_roles(*roles_to_remove, reason="VCレベルアップに伴う旧ランク削除")
+                await member.remove_roles(*roles_to_remove, reason="VCレベル変更に伴う旧ランク削除")
             if target_role and target_role not in member.roles:
-                await member.add_roles(target_role, reason="VCレベルアップに伴う新ランク付与")
+                await member.add_roles(target_role, reason="VCレベル変更に伴う新ランク付与")
                 is_rank_changed = True
         except Exception as e:
             logger.error(f"[{guild.name}] {member.display_name} のVCロール更新失敗: {e}")
@@ -129,7 +131,10 @@ class IndependentVoiceLevelCog(commands.Cog):
         return is_rank_changed
 
     async def get_notification_channel(
-        self, guild: discord.Guild, origin_channel: Optional[discord.abc.GuildChannel], kind: str = "levelup"
+        self,
+        guild: discord.Guild,
+        origin_channel: Optional[discord.abc.GuildChannel],
+        kind: str = "levelup",
     ) -> Optional[discord.TextChannel]:
         """SettingsCog と連携して通知チャンネルを取得する"""
         target_channel_id = None
@@ -147,14 +152,32 @@ class IndependentVoiceLevelCog(commands.Cog):
                         if config:
                             if isinstance(config, dict):
                                 if kind == "levelup":
-                                    target_channel_id = config.get("vc_levelup_channel_id") or config.get("log_vc_levelup_channel_id") or config.get("levelup_channel_id")
+                                    target_channel_id = (
+                                        config.get("vc_levelup_channel_id")
+                                        or config.get("log_vc_levelup_channel_id")
+                                        or config.get("levelup_channel_id")
+                                    )
                                 elif kind == "rankup":
-                                    target_channel_id = config.get("vc_rankup_channel_id") or config.get("log_vc_rankup_channel_id") or config.get("rankup_channel_id") or config.get("vc_levelup_channel_id")
+                                    target_channel_id = (
+                                        config.get("vc_rankup_channel_id")
+                                        or config.get("log_vc_rankup_channel_id")
+                                        or config.get("rankup_channel_id")
+                                        or config.get("vc_levelup_channel_id")
+                                    )
                             else:
                                 if kind == "levelup":
-                                    target_channel_id = getattr(config, "vc_levelup_channel_id", None) or getattr(config, "log_vc_levelup_channel_id", None) or getattr(config, "levelup_channel_id", None)
+                                    target_channel_id = (
+                                        getattr(config, "vc_levelup_channel_id", None)
+                                        or getattr(config, "log_vc_levelup_channel_id", None)
+                                        or getattr(config, "levelup_channel_id", None)
+                                    )
                                 elif kind == "rankup":
-                                    target_channel_id = getattr(config, "vc_rankup_channel_id", None) or getattr(config, "log_vc_rankup_channel_id", None) or getattr(config, "rankup_channel_id", None) or getattr(config, "vc_levelup_channel_id", None)
+                                    target_channel_id = (
+                                        getattr(config, "vc_rankup_channel_id", None)
+                                        or getattr(config, "log_vc_rankup_channel_id", None)
+                                        or getattr(config, "rankup_channel_id", None)
+                                        or getattr(config, "vc_levelup_channel_id", None)
+                                    )
                         if target_channel_id:
                             break
                     except Exception as e:
@@ -173,6 +196,7 @@ class IndependentVoiceLevelCog(commands.Cog):
                 if (
                     target_channel
                     and isinstance(target_channel, discord.TextChannel)
+                    and guild.me
                     and target_channel.permissions_for(guild.me).send_messages
                 ):
                     return target_channel
@@ -182,9 +206,19 @@ class IndependentVoiceLevelCog(commands.Cog):
         if kind == "rankup":
             return await self.get_notification_channel(guild, origin_channel, kind="levelup")
 
-        return guild.text_channels[0] if guild.text_channels else (origin_channel if isinstance(origin_channel, discord.TextChannel) else None)
+        return (
+            guild.text_channels[0]
+            if guild.text_channels
+            else (origin_channel if isinstance(origin_channel, discord.TextChannel) else None)
+        )
 
-    async def _add_vc_xp(self, guild_id: int, user_id: int, earned_xp: int, member: Optional[discord.Member] = None):
+    async def _add_vc_xp(
+        self,
+        guild_id: int,
+        user_id: int,
+        earned_xp: int,
+        member: Optional[discord.Member] = None,
+    ):
         """データベースへのXP加算とレベルアップ・通知・ロール更新処理"""
         if not self.db_pool or earned_xp <= 0:
             return
@@ -193,9 +227,9 @@ class IndependentVoiceLevelCog(commands.Cog):
             async with self.db_pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
-                    SELECT vc_xp, vc_level FROM vc_user_levels 
+                    SELECT vc_xp, vc_level FROM vc_user_levels
                     WHERE guild_id = $1 AND user_id = $2
-                """,
+                    """,
                     guild_id,
                     user_id,
                 )
@@ -210,12 +244,12 @@ class IndependentVoiceLevelCog(commands.Cog):
                     """
                     INSERT INTO vc_user_levels (guild_id, user_id, vc_xp, vc_level, last_active_at)
                     VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (guild_id, user_id) 
-                    DO UPDATE SET 
+                    ON CONFLICT (guild_id, user_id)
+                    DO UPDATE SET
                         vc_xp = EXCLUDED.vc_xp,
                         vc_level = EXCLUDED.vc_level,
                         last_active_at = EXCLUDED.last_active_at
-                """,
+                    """,
                     guild_id,
                     user_id,
                     new_xp,
@@ -251,7 +285,10 @@ class IndependentVoiceLevelCog(commands.Cog):
                                 color=discord.Color.purple(),
                             )
                             try:
-                                await rank_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=False))
+                                await rank_channel.send(
+                                    embed=embed,
+                                    allowed_mentions=discord.AllowedMentions(users=False),
+                                )
                             except Exception:
                                 pass
 
@@ -291,7 +328,10 @@ class IndependentVoiceLevelCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(
-        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
     ):
         if member.bot:
             return
@@ -326,7 +366,11 @@ class IndependentVoiceLevelCog(commands.Cog):
                 if mins >= 1:
                     earned = int(mins * random.randint(3, 6))
                     await self._add_vc_xp(g_id, u_id, earned, member)
-            elif len(after.channel.members) > 1 and key not in self.active_vc_sessions and not (after.self_deaf or after.deaf):
+            elif (
+                len(after.channel.members) > 1
+                and key not in self.active_vc_sessions
+                and not (after.self_deaf or after.deaf)
+            ):
                 self.active_vc_sessions[key] = now
 
     # ==========================================
@@ -334,21 +378,27 @@ class IndependentVoiceLevelCog(commands.Cog):
     # ==========================================
     @app_commands.command(
         name="vclevel",
-        description="あなたの現在のVC通話レベルとランクを確認します"
+        description="あなたの現在のVC通話レベルとランクを確認します",
     )
     @app_commands.describe(target="確認したいユーザー（省略可能）")
-    async def vclevel(self, interaction: discord.Interaction, target: discord.User | None = None):
+    async def vclevel(
+        self,
+        interaction: discord.Interaction,
+        target: Optional[discord.User] = None,
+    ):
         user = target or interaction.user
         if not interaction.guild or not self.db_pool:
-            await interaction.response.send_message("サーバー内で実行してください。", ephemeral=True)
+            await interaction.response.send_message(
+                "サーバー内で実行してください。", ephemeral=True
+            )
             return
 
         async with self.db_pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT vc_xp, vc_level FROM vc_user_levels 
+                SELECT vc_xp, vc_level FROM vc_user_levels
                 WHERE guild_id = $1 AND user_id = $2
-            """,
+                """,
                 interaction.guild.id,
                 user.id,
             )
@@ -356,11 +406,11 @@ class IndependentVoiceLevelCog(commands.Cog):
         xp = row["vc_xp"] if row else 0
         lvl = row["vc_level"] if row else 1
         rank_name, rank_color = self._get_vc_rank(lvl)
-        next_xp = int(60 * (lvl**1.4))
+        next_xp = int(60 * (lvl ** 1.4))
 
         embed = discord.Embed(
             title=f"🎙️ {user.display_name} のVC通話ステータス",
-            color=rank_color
+            color=rank_color,
         )
         embed.set_thumbnail(url=user.display_avatar.url)
         embed.add_field(name="VC称号", value=f"**{rank_name}**", inline=False)
@@ -371,11 +421,13 @@ class IndependentVoiceLevelCog(commands.Cog):
 
     @app_commands.command(
         name="vcrank",
-        description="このサーバーのVC通話時間ランキングTOP10を表示します"
+        description="このサーバーのVC通話時間ランキングTOP10を表示します",
     )
     async def vc_ranking(self, interaction: discord.Interaction):
         if not interaction.guild or not self.db_pool:
-            await interaction.response.send_message("サーバー内で実行してください。", ephemeral=True)
+            await interaction.response.send_message(
+                "サーバー内で実行してください。", ephemeral=True
+            )
             return
 
         await interaction.response.defer()
@@ -383,12 +435,12 @@ class IndependentVoiceLevelCog(commands.Cog):
         async with self.db_pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT user_id, vc_xp, vc_level 
-                FROM vc_user_levels 
-                WHERE guild_id = $1 
-                ORDER BY vc_xp DESC 
+                SELECT user_id, vc_xp, vc_level
+                FROM vc_user_levels
+                WHERE guild_id = $1
+                ORDER BY vc_xp DESC
                 LIMIT 10
-            """,
+                """,
                 interaction.guild.id,
             )
 
@@ -406,7 +458,15 @@ class IndependentVoiceLevelCog(commands.Cog):
             m = interaction.guild.get_member(r["user_id"])
             name = m.display_name if m else f"ユーザー({r['user_id']})"
             r_name, _ = self._get_vc_rank(r["vc_level"])
-            medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**{i}.**"
+            medal = (
+                "🥇"
+                if i == 1
+                else "🥈"
+                if i == 2
+                else "🥉"
+                if i == 3
+                else f"**{i}.**"
+            )
             lines.append(f"{medal} **{name}** - Lv.{r['vc_level']} ({r_name}) | `{r['vc_xp']} XP`")
 
         embed.description = "\n".join(lines)
@@ -426,9 +486,10 @@ class IndependentVoiceLevelCog(commands.Cog):
             )
             return
 
-        if not guild.me.guild_permissions.manage_roles:
+        if not guild.me or not guild.me.guild_permissions.manage_roles:
             await interaction.response.send_message(
-                "❌ ボットに「ロールの管理 (Manage Roles)」権限がありません。", ephemeral=True
+                "❌ ボットに「ロールの管理 (Manage Roles)」権限がありません。",
+                ephemeral=True,
             )
             return
 
@@ -456,8 +517,8 @@ class IndependentVoiceLevelCog(commands.Cog):
         already_has_novice_count = 0
         has_higher_rank_count = 0
 
-        members = guild.members
-        if len(members) < guild.member_count:
+        members = list(guild.members)
+        if guild.member_count and len(members) < guild.member_count:
             try:
                 members = [m async for m in guild.fetch_members(limit=None)]
             except Exception:
@@ -492,13 +553,13 @@ class IndependentVoiceLevelCog(commands.Cog):
             f"・上位のVCランクを所有（除外）: **{has_higher_rank_count} 人**"
         )
 
-@app_commands.command(
+    @app_commands.command(
         name="create_vc_roles",
         description="未作成のVCランクロールを一括作成します（管理者・オーナー専用）",
     )
-@app_commands.guild_only()
-@admin_or_owner()
-async def create_vc_roles(self, interaction: discord.Interaction):
+    @app_commands.guild_only()
+    @admin_or_owner()
+    async def create_vc_roles(self, interaction: discord.Interaction):
         guild = interaction.guild
         if not guild:
             await interaction.response.send_message(
@@ -506,7 +567,7 @@ async def create_vc_roles(self, interaction: discord.Interaction):
             )
             return
 
-        if not guild.me.guild_permissions.manage_roles:
+        if not guild.me or not guild.me.guild_permissions.manage_roles:
             await interaction.response.send_message(
                 "❌ ボットに「ロールの管理 (Manage Roles)」権限がありません。",
                 ephemeral=True,
@@ -520,7 +581,6 @@ async def create_vc_roles(self, interaction: discord.Interaction):
         already_exists: list[str] = []
         failed_roles: list[str] = []
 
-        # 低いランク順（1 -> 50 -> 150 -> 300 -> 500）で作るとロール階層も見やすい
         for _, (role_name, color) in sorted(VC_RANKS.items(), key=lambda x: x[0]):
             if role_name in existing_role_names:
                 already_exists.append(role_name)
@@ -563,25 +623,25 @@ async def create_vc_roles(self, interaction: discord.Interaction):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-@app_commands.command(
+    @app_commands.command(
         name="vcxp",
         description="ユーザーのVC XPを増減または設定します（管理者・オーナー専用）",
     )
-@app_commands.guild_only()
-@admin_or_owner()
-@app_commands.describe(
+    @app_commands.guild_only()
+    @admin_or_owner()
+    @app_commands.describe(
         target="対象ユーザー",
         amount="増減するXP（例: 100 で加算、-50 で減算）",
         mode="delta: 増減（デフォルト） / set: 指定値に設定",
         notify="レベルアップ・ロール変更時に通知やロール更新を行うか（デフォルト: True）",
     )
-@app_commands.choices(
+    @app_commands.choices(
         mode=[
             app_commands.Choice(name="増減する (delta)", value="delta"),
             app_commands.Choice(name="値を指定する (set)", value="set"),
         ]
     )
-async def vcxp(
+    async def vcxp(
         self,
         interaction: discord.Interaction,
         target: discord.Member,
@@ -685,6 +745,7 @@ async def vcxp(
             f"・ランク: `{old_rank_name}` → **`{rank_name}`**",
             ephemeral=True,
         )
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(IndependentVoiceLevelCog(bot))
