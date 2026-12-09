@@ -61,7 +61,12 @@ class IndependentVoiceLevelCog(commands.Cog):
                 for member in vc.members:
                     if member.bot:
                         continue
-                    if not member.voice or len(vc.members) == 1 or member.voice.self_deaf or member.voice.deaf:
+                    if (
+                        not member.voice
+                        or len(vc.members) == 1
+                        or member.voice.self_deaf
+                        or member.voice.deaf
+                    ):
                         continue
                     self.active_vc_sessions[(guild.id, member.id)] = now
 
@@ -472,13 +477,13 @@ class IndependentVoiceLevelCog(commands.Cog):
         embed.description = "\n".join(lines)
         await interaction.followup.send(embed=embed)
 
-@app_commands.command(
+    @app_commands.command(
         name="sync_vc_roles",
         description="全メンバーのVCレベルに応じたランクロールを一括付与・同期します（管理者・オーナー専用）",
     )
-@app_commands.guild_only()
-@admin_or_owner()
-async def sync_vc_roles(self, interaction: discord.Interaction):
+    @app_commands.guild_only()
+    @admin_or_owner()
+    async def sync_vc_roles(self, interaction: discord.Interaction):
         guild = interaction.guild
         if not guild or not self.db_pool:
             await interaction.response.send_message(
@@ -586,13 +591,13 @@ async def sync_vc_roles(self, interaction: discord.Interaction):
             ephemeral=True,
         )
 
-@app_commands.command(
+    @app_commands.command(
         name="create_vc_roles",
         description="未作成のVCランクロールを一括作成します（管理者・オーナー専用）",
     )
-@app_commands.guild_only()
-@admin_or_owner()
-async def create_vc_roles(self, interaction: discord.Interaction):
+    @app_commands.guild_only()
+    @admin_or_owner()
+    async def create_vc_roles(self, interaction: discord.Interaction):
         guild = interaction.guild
         if not guild:
             await interaction.response.send_message(
@@ -656,25 +661,25 @@ async def create_vc_roles(self, interaction: discord.Interaction):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-@app_commands.command(
+    @app_commands.command(
         name="vcxp",
         description="ユーザーのVC XPを増減または設定します（管理者・オーナー専用）",
     )
-@app_commands.guild_only()
-@admin_or_owner()
-@app_commands.describe(
+    @app_commands.guild_only()
+    @admin_or_owner()
+    @app_commands.describe(
         target="対象ユーザー",
         amount="増減するXP（例: 100 で加算、-50 で減算）",
         mode="delta: 増減（デフォルト） / set: 指定値に設定",
         notify="レベルアップ・ロール変更時に通知やロール更新を行うか（デフォルト: True）",
     )
-@app_commands.choices(
+    @app_commands.choices(
         mode=[
             app_commands.Choice(name="増減する (delta)", value="delta"),
             app_commands.Choice(name="値を指定する (set)", value="set"),
         ]
     )
-async def vcxp(
+    async def vcxp(
         self,
         interaction: discord.Interaction,
         target: discord.Member,
