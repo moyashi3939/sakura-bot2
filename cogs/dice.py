@@ -163,6 +163,9 @@ class Dice(commands.Cog):
             memo = ccb_match.group(3)
 
             val = random.randint(1, 100)
+            achievement_cog = self.bot.get_cog("AchievementsCog")
+            if achievement_cog:
+                await achievement_cog.record_d100(message.guild.id, message.author.id, val <= 5)
             desc, color = self._eval_coc6(val, target, memo)
             await self._send_result(message, desc, is_secret, color)
             return

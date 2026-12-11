@@ -102,6 +102,12 @@ class CommandsCog(commands.Cog):
     async def omikuji(self, interaction: discord.Interaction):
         fortunes = ["大吉 🌟", "吉 🎯", "中吉 😊", "小吉 👍", "末吉 🌿", "凶 👻", "半吉", "元凶", "大凶", "半凶", "大狂", "狂","勉強"]
         result = random.choice(fortunes)
+        if interaction.guild_id:
+            achievement_cog = self.bot.get_cog("AchievementsCog")
+            if achievement_cog:
+                await achievement_cog.record_omikuji(
+                    interaction.guild_id, interaction.user.id, result.startswith("大凶")
+                )
         await interaction.response.send_message(f"{interaction.user.mention} さんの今日の運勢は... **{result}** です！")
 
     @app_commands.command(name="timer", description="指定した分数後にメンションで通知します（最大180分・再起動しても消えません）")

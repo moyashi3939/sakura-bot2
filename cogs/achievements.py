@@ -1,0 +1,751 @@
+"""Server achievements tracked in the shared PostgreSQL database."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from utils.db import get_pool
+from utils.perms import admin_or_owner
+
+logger = logging.getLogger(__name__)
+
+ACHIEVEMENTS = {
+    "first_message": ("はじめの一歩", "サーバーで初めてメッセージを送る", "💬"),
+    "messages_100": ("おしゃべり好き", "メッセージを100件送る", "🗨️"),
+    "messages_500": ("常連さん", "メッセージを500件送る", "🧑‍🤝‍🧑"),
+    "messages_1000": ("おしゃべりマスター", "メッセージを1,000件送る", "📣"),
+    "messages_5000": ("サーバーの語り部", "メッセージを5,000件送る", "📚"),
+    "first_reaction": ("気持ちを伝えよう", "初めてリアクションを付ける", "✨"),
+    "reactions_10": ("反応上手", "リアクションを10回付ける", "👏"),
+    "reactions_100": ("リアクション名人", "リアクションを100回付ける", "🌟"),
+    "reactions_500": ("リアクションコレクター", "リアクションを500回付ける", "🎉"),
+    "night_owl": ("丑三つ時の住人", "午前2時から4時の間に投稿する", "🌙"),
+    "morning_greeting": ("朝一番の挨拶", "午前5時から7時に「おはよう」と投稿する", "🌅"),
+    "new_year": ("年越しの瞬間", "1月1日の0時台に投稿する", "🎍"),
+    "perfect_time": ("ジャストタイム", "00分00秒またはゾロ目の時刻に投稿する", "⏰"),
+    "time_traveler": ("浦島太郎", "30日以上ぶりに投稿する", "🐢"),
+    "quick_reply": ("早打ち", "誰かの投稿に1秒以内に返信する", "⚡"),
+    "grass_100": ("草原の主", "「w」または「草」を累計100回使う", "🌱"),
+    "long_message": ("長文おつかれ", "120文字以上の投稿をする", "📝"),
+    "textless_10_days": ("言葉はいらない", "画像やスタンプだけの投稿を10日連続でする", "🖼️"),
+    "daily_reactions_20": ("リアクション職人", "1日に別々の投稿へ20回リアクションする", "🎨"),
+    "quick_changes_10": ("優柔不断", "投稿から5秒以内の編集または削除を10回行う", "🌀"),
+    "unknown_command": ("存在しない記憶", "存在しないプレフィックスコマンドを実行しようとする", "🫥"),
+    "unlucky_streak": ("ガチャ爆死", "おみくじで2回連続「大凶」を引く", "💀"),
+    "lucky_streak": ("豪運", "ダイスで2回連続クリティカルを出す", "🍀"),
+    "quick_exit": ("一瞬の顔出し", "VC入室から5秒以内に退出する", "👋"),
+    "solo_voice_10m": ("ぼっち通話", "1人きりのVCに10分滞在する", "🎧"),
+    "secret_midnight": ("深夜の秘密", "午前3時33分に投稿する", "🕵️"),
+    "flag_recovery": ("見事なフラグ回収", "「寝る」「落ちる」と言ってから30分後も投稿またはVC参加を続ける", "🚩"),
+    "number_magic": ("数字の魔術師", "直前に投稿されたダイス結果と同じ数字を投稿する", "🔢"),
+    "link_delivery": ("リンクの配達員", "URL・画像・動画を累計100回共有する", "📦"),
+    "rainbow_reactions": ("七色のリアクション", "自分の投稿に異なるリアクションが7種類付く", "🌈"),
+    "emoji_complete": ("コンプリートへの道", "サーバーのカスタム絵文字を全種類使う", "🧩"),
+    "streak_7": ("連続ログイン 7日", "7日連続で1日1回以上投稿する", "🔥"),
+    "streak_30": ("連続ログイン 30日", "30日連続で1日1回以上投稿する", "📅"),
+    "streak_100": ("連続ログイン 100日", "100日連続で1日1回以上投稿する", "🏆"),
+    "april_fools": ("嘘つきの祭典", "4月1日に「嘘」または「エイプリルフール」と投稿する", "🤥"),
+    "christmas_voice": ("聖夜の通話", "12月25日にVCへ参加する", "🎄"),
+}
+MESSAGE_MILESTONES = {
+    1: "first_message", 100: "messages_100", 500: "messages_500",
+    1000: "messages_1000", 5000: "messages_5000",
+}
+REACTION_MILESTONES = {
+    1: "first_reaction", 10: "reactions_10", 100: "reactions_100",
+    500: "reactions_500",
+}
+CUSTOM_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]{2,32}:\d{15,22}>")
+
+
+def is_emoji_only(text: str) -> bool:
+    """Return true for emoji-only text, including custom Discord emoji tokens."""
+    text = text.strip()
+    if not text:
+        return False
+    custom_only = CUSTOM_EMOJI_RE.sub("", text).strip() == "" and bool(CUSTOM_EMOJI_RE.search(text))
+    has_emoji = custom_only or any(
+        0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF
+        for char in text
+    )
+    allowed = all(
+        char.isspace() or char in "\u200d\ufe0e\ufe0f\u20e3#*0123456789"
+        or 0x1F000 <= ord(char) <= 0x1FAFF
+        or 0x2600 <= ord(char) <= 0x27BF
+        for char in CUSTOM_EMOJI_RE.sub("", text)
+    )
+    return has_emoji and allowed
+
+
+class AchievementsCog(commands.Cog):
+    achievement_group = app_commands.Group(
+        name="achievement", description="実績ランキングと管理コマンド", guild_only=True
+    )
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self.db_pool = None
+        self.voice_sessions: dict[tuple[int, int], tuple[datetime, int, asyncio.Task]] = {}
+        self.flag_tasks: dict[tuple[int, int], asyncio.Task] = {}
+        self.last_chat_activity: dict[tuple[int, int], datetime] = {}
+        self.last_dice_result: dict[int, tuple[int, int]] = {}
+        self.message_owners: dict[int, int] = {}
+
+    async def cog_load(self):
+        self.db_pool = await get_pool(self.bot)
+        async with self.db_pool.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_stats (
+                    guild_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    messages BIGINT NOT NULL DEFAULT 0,
+                    reactions BIGINT NOT NULL DEFAULT 0,
+                    grass_count BIGINT NOT NULL DEFAULT 0,
+                    quick_changes BIGINT NOT NULL DEFAULT 0,
+                    shared_count BIGINT NOT NULL DEFAULT 0,
+                    last_message_at TIMESTAMPTZ,
+                    PRIMARY KEY (guild_id, user_id)
+                )
+            """)
+            await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS grass_count BIGINT NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS quick_changes BIGINT NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS shared_count BIGINT NOT NULL DEFAULT 0")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS user_achievements (
+                    guild_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    achievement_id TEXT NOT NULL,
+                    unlocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (guild_id, user_id, achievement_id)
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_daily_reactions (
+                    guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+                    day DATE NOT NULL, message_id BIGINT NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, day, message_id)
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_daily_posts (
+                    guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+                    day DATE NOT NULL, textless BOOLEAN NOT NULL DEFAULT FALSE,
+                    PRIMARY KEY (guild_id, user_id, day)
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_random_streaks (
+                    guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+                    kind TEXT NOT NULL, streak INT NOT NULL DEFAULT 0,
+                    PRIMARY KEY (guild_id, user_id, kind)
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_user_days (
+                    guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, day DATE NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, day)
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_custom_emoji_use (
+                    guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, emoji_id BIGINT NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, emoji_id)
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS achievement_message_reactions (
+                    guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
+                    emoji_key TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, message_id, emoji_key)
+                )
+            """)
+
+    async def _record(self, guild_id: int, user_id: int, kind: str):
+        column = "messages" if kind == "message" else "reactions"
+        milestones = MESSAGE_MILESTONES if kind == "message" else REACTION_MILESTONES
+        unlocked_id = None
+        ordinal = None
+        async with self.db_pool.acquire() as conn:
+            count = await conn.fetchval(f"""
+                INSERT INTO achievement_stats (guild_id, user_id, {column})
+                VALUES ($1, $2, 1)
+                ON CONFLICT (guild_id, user_id) DO UPDATE
+                SET {column} = achievement_stats.{column} + 1
+                RETURNING {column}
+            """, guild_id, user_id)
+            achievement_id = milestones.get(count)
+            if achievement_id:
+                async with conn.transaction():
+                    # Serialize the same achievement within a server so its ordinal is accurate.
+                    await conn.fetchval(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        f"{guild_id}:{achievement_id}",
+                    )
+                    inserted = await conn.fetchval("""
+                        INSERT INTO user_achievements (guild_id, user_id, achievement_id)
+                        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+                        RETURNING achievement_id
+                    """, guild_id, user_id, achievement_id)
+                    if inserted:
+                        unlocked_id = achievement_id
+                        ordinal = await conn.fetchval("""
+                            SELECT COUNT(*) FROM user_achievements
+                            WHERE guild_id = $1 AND achievement_id = $2
+                        """, guild_id, achievement_id)
+
+        if unlocked_id:
+            await self._send_unlock_notice(guild_id, user_id, unlocked_id, ordinal)
+            await self._sync_winner_role(guild_id)
+
+    async def _unlock(self, guild_id: int, user_id: int, achievement_id: str):
+        ordinal = None
+        async with self.db_pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.fetchval(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    f"{guild_id}:{achievement_id}",
+                )
+                inserted = await conn.fetchval("""
+                    INSERT INTO user_achievements (guild_id, user_id, achievement_id)
+                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+                    RETURNING achievement_id
+                """, guild_id, user_id, achievement_id)
+                if inserted:
+                    ordinal = await conn.fetchval("""
+                        SELECT COUNT(*) FROM user_achievements
+                        WHERE guild_id = $1 AND achievement_id = $2
+                    """, guild_id, achievement_id)
+        if ordinal is not None:
+            await self._send_unlock_notice(guild_id, user_id, achievement_id, ordinal)
+            await self._sync_winner_role(guild_id)
+
+    async def _sync_winner_role(self, guild_id: int):
+        settings = self.bot.get_cog("SettingsCog")
+        guild = self.bot.get_guild(guild_id)
+        if not settings or not guild:
+            return
+        config = await settings.get_achievement_config(guild_id)
+        role_id = config.get("winner_role_id")
+        role = guild.get_role(role_id) if role_id else None
+        if role is None:
+            return
+        async with self.db_pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT user_id, COUNT(*) AS total FROM user_achievements
+                WHERE guild_id=$1 GROUP BY user_id ORDER BY total DESC
+            """, guild_id)
+        top_count = rows[0]["total"] if rows else 0
+        winners = {row["user_id"] for row in rows if row["total"] == top_count} if top_count else set()
+        try:
+            for member in guild.members:
+                has_role = role in member.roles
+                should_have = member.id in winners
+                if should_have and not has_role:
+                    await member.add_roles(role, reason="実績獲得数ランキング上位")
+                elif has_role and not should_have:
+                    await member.remove_roles(role, reason="実績獲得数ランキング更新")
+        except discord.HTTPException:
+            logger.exception("実績1位ロールの更新に失敗しました (guild=%s)", guild_id)
+
+    async def _increment(self, guild_id: int, user_id: int, column: str, amount: int = 1) -> int:
+        if column not in {"grass_count", "quick_changes", "shared_count"}:
+            raise ValueError("Unsupported achievement counter")
+        async with self.db_pool.acquire() as conn:
+            value = await conn.fetchval(f"""
+                INSERT INTO achievement_stats (guild_id, user_id, {column}) VALUES ($1, $2, $3)
+                ON CONFLICT (guild_id, user_id) DO UPDATE
+                SET {column} = achievement_stats.{column} + EXCLUDED.{column}
+                RETURNING {column}
+            """, guild_id, user_id, amount)
+        return value
+
+    async def record_omikuji(self, guild_id: int, user_id: int, is_bad: bool):
+        await self._record_random_streak(guild_id, user_id, "omikuji", is_bad, "unlucky_streak")
+
+    async def record_d100(self, guild_id: int, user_id: int, is_critical: bool):
+        await self._record_random_streak(guild_id, user_id, "d100", is_critical, "lucky_streak")
+
+    async def _record_random_streak(
+        self, guild_id: int, user_id: int, kind: str, hit: bool, achievement_id: str
+    ):
+        if not await self._is_enabled(guild_id):
+            return
+        async with self.db_pool.acquire() as conn:
+            streak = await conn.fetchval("""
+                INSERT INTO achievement_random_streaks (guild_id, user_id, kind, streak)
+                VALUES ($1, $2, $3, CASE WHEN $4 THEN 1 ELSE 0 END)
+                ON CONFLICT (guild_id, user_id, kind) DO UPDATE
+                SET streak = CASE WHEN $4 THEN achievement_random_streaks.streak + 1 ELSE 0 END
+                RETURNING streak
+            """, guild_id, user_id, kind, hit)
+        if streak >= 2:
+            await self._unlock(guild_id, user_id, achievement_id)
+
+    async def _is_enabled(self, guild_id: int) -> bool:
+        settings = self.bot.get_cog("SettingsCog")
+        if settings:
+            return await settings.is_feature_enabled(guild_id, "achievements")
+        return False
+
+    async def _observe_dice_result(self, message: discord.Message):
+        guild_id = message.guild.id
+        content = message.content + "\n" + "\n".join(
+            embed.description or "" for embed in message.embeds
+        )
+        if message.author.bot:
+            previous = self.last_dice_result.get(guild_id)
+        else:
+            previous = self.last_dice_result.pop(guild_id, None)
+            guess = message.content.strip()
+            if previous and guess.isdigit() and int(guess) == previous[1]:
+                await self._unlock(guild_id, message.author.id, "number_magic")
+
+        if not re.search(r"(?:\b\d{1,2}d\d{1,6}\b|\bccb\b|ダイス|サイコロ)", content, re.I):
+            return
+        result = re.search(r"\[(\d{1,5})\]", content)
+        if not result:
+            bold_results = re.findall(r"➔\s*\*\*(\d{1,5})\*\*", content)
+            if bold_results:
+                number = int(bold_results[-1])
+            else:
+                expression_result = re.search(
+                    r"\b\d{1,2}d\d{1,6}\b\s*(?:=|:|→|➔)\s*(\d{1,5})", content, re.I
+                )
+                if not expression_result:
+                    return
+                number = int(expression_result.group(1))
+        else:
+            number = int(result.group(1))
+        self.last_dice_result[guild_id] = (message.author.id, number)
+
+    async def _record_daily_activity(self, guild_id: int, user_id: int, day):
+        async with self.db_pool.acquire() as conn:
+            await conn.execute("""
+                INSERT INTO achievement_user_days (guild_id, user_id, day)
+                VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+            """, guild_id, user_id, day)
+            days = await conn.fetch("""
+                SELECT day FROM achievement_user_days
+                WHERE guild_id=$1 AND user_id=$2 AND day <= $3
+                ORDER BY day DESC LIMIT 100
+            """, guild_id, user_id, day)
+        streak = 0
+        expected = day
+        for row in days:
+            if row["day"] != expected:
+                break
+            streak += 1
+            expected -= timedelta(days=1)
+        for milestone, achievement_id in ((7, "streak_7"), (30, "streak_30"), (100, "streak_100")):
+            if streak >= milestone:
+                await self._unlock(guild_id, user_id, achievement_id)
+
+    def _start_flag_timer(self, guild_id: int, user_id: int, started_at: datetime):
+        key = (guild_id, user_id)
+        old_task = self.flag_tasks.pop(key, None)
+        if old_task:
+            old_task.cancel()
+
+        async def check_flag():
+            try:
+                await asyncio.sleep(1800)
+                guild = self.bot.get_guild(guild_id)
+                member = guild.get_member(user_id) if guild else None
+                stayed_active = self.last_chat_activity.get(key, started_at) > started_at
+                stayed_in_voice = bool(member and member.voice and member.voice.channel)
+                if await self._is_enabled(guild_id) and (stayed_active or stayed_in_voice):
+                    await self._unlock(guild_id, user_id, "flag_recovery")
+            except asyncio.CancelledError:
+                pass
+            finally:
+                if self.flag_tasks.get(key) is asyncio.current_task():
+                    self.flag_tasks.pop(key, None)
+
+        self.flag_tasks[key] = asyncio.create_task(check_flag())
+
+    async def _send_unlock_notice(
+        self, guild_id: int, user_id: int, achievement_id: str, ordinal: int
+    ):
+        settings = self.bot.get_cog("SettingsCog")
+        if not settings:
+            return
+        config = await settings.get_achievement_config(guild_id)
+        if not config["enabled"] or not config["channel_id"]:
+            return
+
+        channel = self.bot.get_channel(config["channel_id"])
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(config["channel_id"])
+            except discord.HTTPException:
+                logger.exception("実績通知先チャンネルを取得できません: %s", config["channel_id"])
+                return
+        if not hasattr(channel, "send"):
+            return
+
+        title, condition, emoji = ACHIEVEMENTS[achievement_id]
+        member = self.bot.get_guild(guild_id)
+        user = member.get_member(user_id) if member else None
+        mention = user.mention if user else f"<@{user_id}>"
+        embed = discord.Embed(
+            title=f"{emoji} 実績解除：{title}",
+            description=f"{mention}\n*達成条件：{condition}*",
+            color=discord.Color.gold(),
+        )
+        guild = self.bot.get_guild(guild_id)
+        member_count = sum(not member.bot for member in guild.members) if guild and guild.members else 0
+        percentage = ordinal / member_count * 100 if member_count else 0
+        embed.add_field(name="取得率", value=f"{percentage:.1f}%", inline=True)
+        embed.set_footer(text=f"このサーバーで{ordinal}人目の達成者")
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            logger.exception("実績解除通知の送信に失敗しました (guild=%s)", guild_id)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if not message.guild or not await self._is_enabled(message.guild.id):
+            return
+        guild_id, user_id = message.guild.id, message.author.id
+        self.message_owners[message.id] = user_id
+        now_utc = message.created_at.replace(tzinfo=timezone.utc) if message.created_at.tzinfo is None else message.created_at
+        self.last_chat_activity[(guild_id, user_id)] = now_utc
+        await self._observe_dice_result(message)
+        if message.author.bot:
+            return
+        await self._record(guild_id, user_id, "message")
+
+        local_time = now_utc.astimezone(ZoneInfo("Asia/Tokyo"))
+        if 2 <= local_time.hour < 4:
+            await self._unlock(guild_id, user_id, "night_owl")
+        if 5 <= local_time.hour < 7 and "おはよう" in message.content:
+            await self._unlock(guild_id, user_id, "morning_greeting")
+        if local_time.month == 1 and local_time.day == 1 and local_time.hour == 0:
+            await self._unlock(guild_id, user_id, "new_year")
+        if (local_time.minute == 0 and local_time.second == 0) or local_time.hour == local_time.minute:
+            await self._unlock(guild_id, user_id, "perfect_time")
+        if local_time.hour == 3 and local_time.minute == 33:
+            await self._unlock(guild_id, user_id, "secret_midnight")
+        if local_time.month == 4 and local_time.day == 1 and any(
+            word in message.content for word in ("嘘", "エイプリルフール")
+        ):
+            await self._unlock(guild_id, user_id, "april_fools")
+        if len(message.content) >= 120:
+            await self._unlock(guild_id, user_id, "long_message")
+
+        if any(word in message.content for word in ("寝る", "落ちる")):
+            self._start_flag_timer(guild_id, user_id, now_utc)
+
+        grass = message.content.lower().count("w") + message.content.count("草")
+        if grass:
+            grass_total = await self._increment(guild_id, user_id, "grass_count", grass)
+            if grass_total >= 100:
+                await self._unlock(guild_id, user_id, "grass_100")
+
+        shared = bool(re.search(r"https?://\S+", message.content, re.I)) or any(
+            attachment.content_type and attachment.content_type.startswith(("image/", "video/"))
+            for attachment in message.attachments
+        )
+        if shared and await self._increment(guild_id, user_id, "shared_count") >= 100:
+            await self._unlock(guild_id, user_id, "link_delivery")
+
+        custom_emoji_ids = {
+            int(match.group(1)) for match in CUSTOM_EMOJI_RE.finditer(message.content)
+        }
+        if custom_emoji_ids:
+            async with self.db_pool.acquire() as conn:
+                await conn.executemany("""
+                    INSERT INTO achievement_custom_emoji_use (guild_id, user_id, emoji_id)
+                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+                """, [(guild_id, user_id, emoji_id) for emoji_id in custom_emoji_ids])
+                used_emoji_ids = {
+                    row["emoji_id"] for row in await conn.fetch(
+                        "SELECT emoji_id FROM achievement_custom_emoji_use WHERE guild_id=$1 AND user_id=$2",
+                        guild_id, user_id,
+                    )
+                }
+            server_emoji_ids = {emoji.id for emoji in message.guild.emojis}
+            if server_emoji_ids and server_emoji_ids <= used_emoji_ids:
+                await self._unlock(guild_id, user_id, "emoji_complete")
+
+        if message.reference and isinstance(message.reference.resolved, discord.Message):
+            reply_delay = (now_utc - message.reference.resolved.created_at).total_seconds()
+            if 0 <= reply_delay <= 1:
+                await self._unlock(guild_id, user_id, "quick_reply")
+
+        async with self.db_pool.acquire() as conn:
+            previous = await conn.fetchval(
+                "SELECT last_message_at FROM achievement_stats WHERE guild_id=$1 AND user_id=$2",
+                guild_id, user_id,
+            )
+            await conn.execute("""
+                INSERT INTO achievement_stats (guild_id, user_id, last_message_at)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (guild_id, user_id) DO UPDATE SET last_message_at = EXCLUDED.last_message_at
+            """, guild_id, user_id, now_utc)
+        if previous and (now_utc - previous).total_seconds() >= 30 * 86400:
+            await self._unlock(guild_id, user_id, "time_traveler")
+
+        await self._record_daily_activity(guild_id, user_id, local_time.date())
+
+        textless = (
+            not message.content.strip() and bool(message.attachments or message.stickers)
+        ) or is_emoji_only(message.content)
+        async with self.db_pool.acquire() as conn:
+            await conn.execute("""
+                INSERT INTO achievement_daily_posts (guild_id, user_id, day, textless)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (guild_id, user_id, day) DO UPDATE
+                SET textless = achievement_daily_posts.textless AND EXCLUDED.textless
+            """, guild_id, user_id, local_time.date(), textless)
+            dates = await conn.fetch("""
+                SELECT day FROM achievement_daily_posts
+                WHERE guild_id=$1 AND user_id=$2 AND textless AND day <= $3
+                ORDER BY day DESC LIMIT 10
+            """, guild_id, user_id, local_time.date())
+        streak = 0
+        expected = local_time.date()
+        for row in dates:
+            if row["day"] != expected:
+                break
+            streak += 1
+            expected -= timedelta(days=1)
+        if streak >= 10:
+            await self._unlock(guild_id, user_id, "textless_10_days")
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if (
+            before.guild and not before.author.bot and after.edited_at
+            and (after.edited_at - before.created_at).total_seconds() <= 5
+        ):
+            await self._count_quick_change(before.guild.id, before.author.id)
+
+    @commands.Cog.listener()
+    async def on_message_delete(self, message: discord.Message):
+        if message.guild and not message.author.bot:
+            age = (discord.utils.utcnow() - message.created_at).total_seconds()
+            if age <= 5:
+                await self._count_quick_change(message.guild.id, message.author.id)
+
+    async def _count_quick_change(self, guild_id: int, user_id: int):
+        if not await self._is_enabled(guild_id):
+            return
+        if await self._increment(guild_id, user_id, "quick_changes") >= 10:
+            await self._unlock(guild_id, user_id, "quick_changes_10")
+
+    @commands.Cog.listener()
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
+        if (
+            isinstance(error, commands.CommandNotFound)
+            and ctx.guild and not ctx.author.bot
+            and await self._is_enabled(ctx.guild.id)
+        ):
+            await self._unlock(ctx.guild.id, ctx.author.id, "unknown_command")
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if (
+            payload.guild_id
+            and payload.member
+            and not payload.member.bot
+            and await self._is_enabled(payload.guild_id)
+        ):
+            await self._record(payload.guild_id, payload.user_id, "reaction")
+            today = discord.utils.utcnow().astimezone(ZoneInfo("Asia/Tokyo")).date()
+            daily_complete = False
+            async with self.db_pool.acquire() as conn:
+                added = await conn.fetchval("""
+                    INSERT INTO achievement_daily_reactions (guild_id, user_id, day, message_id)
+                    VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING message_id
+                """, payload.guild_id, payload.user_id, today, payload.message_id)
+                if added:
+                    distinct = await conn.fetchval("""
+                        SELECT COUNT(*) FROM achievement_daily_reactions
+                        WHERE guild_id=$1 AND user_id=$2 AND day=$3
+                    """, payload.guild_id, payload.user_id, today)
+                    daily_complete = distinct >= 20
+            if daily_complete:
+                await self._unlock(payload.guild_id, payload.user_id, "daily_reactions_20")
+
+            message_owner_id = self.message_owners.get(payload.message_id)
+            if message_owner_id is None:
+                channel = self.bot.get_channel(payload.channel_id)
+                if channel is None:
+                    try:
+                        channel = await self.bot.fetch_channel(payload.channel_id)
+                    except discord.HTTPException:
+                        return
+                if not hasattr(channel, "fetch_message"):
+                    return
+                try:
+                    reacted_message = await channel.fetch_message(payload.message_id)
+                except discord.HTTPException:
+                    return
+                if reacted_message.author.bot:
+                    return
+                message_owner_id = reacted_message.author.id
+                self.message_owners[payload.message_id] = message_owner_id
+            if message_owner_id:
+                emoji_key = (
+                    f"custom:{payload.emoji.id}" if payload.emoji.id else f"unicode:{payload.emoji.name}"
+                )
+                async with self.db_pool.acquire() as conn:
+                    await conn.execute("""
+                        INSERT INTO achievement_message_reactions (guild_id, user_id, message_id, emoji_key)
+                        VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING
+                    """, payload.guild_id, message_owner_id, payload.message_id, emoji_key)
+                    colors = await conn.fetchval("""
+                        SELECT COUNT(*) FROM achievement_message_reactions
+                        WHERE guild_id=$1 AND user_id=$2 AND message_id=$3
+                    """, payload.guild_id, message_owner_id, payload.message_id)
+                if colors >= 7:
+                    await self._unlock(payload.guild_id, message_owner_id, "rainbow_reactions")
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
+    ):
+        if member.bot or not await self._is_enabled(member.guild.id):
+            return
+        key = (member.guild.id, member.id)
+        if before.channel == after.channel:
+            return
+        session = self.voice_sessions.pop(key, None)
+        if session:
+            joined_at, _channel_id, task = session
+            task.cancel()
+            elapsed = (discord.utils.utcnow() - joined_at).total_seconds()
+            if elapsed <= 5:
+                await self._unlock(member.guild.id, member.id, "quick_exit")
+        if after.channel:
+            local_day = discord.utils.utcnow().astimezone(ZoneInfo("Asia/Tokyo"))
+            if local_day.month == 12 and local_day.day == 25:
+                await self._unlock(member.guild.id, member.id, "christmas_voice")
+            joined_at = discord.utils.utcnow()
+            task = asyncio.create_task(self._check_solo_voice(member.guild.id, member.id, after.channel.id))
+            self.voice_sessions[key] = (joined_at, after.channel.id, task)
+
+    async def _check_solo_voice(self, guild_id: int, user_id: int, channel_id: int):
+        try:
+            await asyncio.sleep(600)
+            guild = self.bot.get_guild(guild_id)
+            channel = guild.get_channel(channel_id) if guild else None
+            if (
+                channel and len(channel.members) == 1 and channel.members[0].id == user_id
+                and await self._is_enabled(guild_id)
+            ):
+                await self._unlock(guild_id, user_id, "solo_voice_10m")
+        except asyncio.CancelledError:
+            pass
+
+    @achievement_group.command(name="ranking", description="実績の獲得数ランキングを表示します")
+    async def achievement_ranking(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("サーバー内で使ってください。", ephemeral=True)
+            return
+        async with self.db_pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT user_id, COUNT(*) AS total, MIN(unlocked_at) AS first_unlocked
+                FROM user_achievements WHERE guild_id=$1
+                GROUP BY user_id ORDER BY total DESC, first_unlocked ASC LIMIT 10
+            """, interaction.guild_id)
+        if not rows:
+            description = "まだ実績を獲得したメンバーはいません。"
+        else:
+            medals = ("🥇", "🥈", "🥉")
+            description = "\n".join(
+                f"{medals[i] if i < 3 else f'{i + 1}.'} <@{row['user_id']}> — **{row['total']} / {len(ACHIEVEMENTS)}**"
+                for i, row in enumerate(rows)
+            )
+        embed = discord.Embed(title="🏆 実績獲得数ランキング", description=description, color=discord.Color.gold())
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="achievement_role", description="実績数1位ロールを作成して自動付与します")
+    @app_commands.guild_only()
+    @admin_or_owner(manage_guild=True)
+    async def achievement_role(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        settings = self.bot.get_cog("SettingsCog")
+        if guild is None or settings is None:
+            await interaction.response.send_message("サーバー内で実行してください。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        config = await settings.get_achievement_config(guild.id)
+        current = guild.get_role(config.get("winner_role_id")) if config.get("winner_role_id") else None
+        if current:
+            await self._sync_winner_role(guild.id)
+            await interaction.followup.send(
+                f"実績1位ロール {current.mention} は設定済みです。既存のロールを再利用します。",
+                ephemeral=True,
+            )
+            return
+        bot_member = guild.me
+        if bot_member is None or not bot_member.guild_permissions.manage_roles:
+            await interaction.followup.send(
+                "Botに「ロールの管理」権限を付与してから実行してください。", ephemeral=True
+            )
+            return
+        try:
+            role = await guild.create_role(
+                name="実績ランキング1位", color=discord.Color.gold(),
+                reason=f"実行者: {interaction.user} ({interaction.user.id})",
+            )
+            await settings._upsert(guild.id, achievement_winner_role_id=role.id)
+            await self._sync_winner_role(guild.id)
+        except discord.HTTPException:
+            logger.exception("実績1位ロールの作成に失敗しました (guild=%s)", guild.id)
+            await interaction.followup.send(
+                "ロールを作成できませんでした。Botのロール管理権限とロール位置を確認してください。",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"🏆 {role.mention} を作成しました。実績数が最多のメンバーに自動で付与し、首位が変わると付け替えます。",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="achievements", description="自分やメンバーの実績を確認します")
+    @app_commands.describe(member="実績を見るメンバー（省略すると自分）")
+    async def achievements(self, interaction: discord.Interaction, member: discord.Member | None = None):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("サーバー内で使ってください。", ephemeral=True)
+            return
+        target = member or interaction.user
+        async with self.db_pool.acquire() as conn:
+            stats = await conn.fetchrow("""
+                SELECT messages, reactions FROM achievement_stats
+                WHERE guild_id = $1 AND user_id = $2
+            """, interaction.guild_id, target.id)
+            unlocked = await conn.fetch("""
+                SELECT achievement_id FROM user_achievements
+                WHERE guild_id = $1 AND user_id = $2 ORDER BY unlocked_at
+            """, interaction.guild_id, target.id)
+
+        unlocked_ids = {row["achievement_id"] for row in unlocked}
+        lines = []
+        for achievement_id, (title, description, emoji) in ACHIEVEMENTS.items():
+            if achievement_id == "secret_midnight" and achievement_id not in unlocked_ids:
+                lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
+            else:
+                lines.append(
+                    f"{emoji} {'🔓' if achievement_id in unlocked_ids else '🔒'} **{title}** — {description}"
+                )
+        embed = discord.Embed(title=f"🏅 {target.display_name}の実績", description="\n".join(lines), color=discord.Color.gold())
+        embed.add_field(name="達成数", value=f"{len(unlocked_ids)} / {len(ACHIEVEMENTS)}", inline=True)
+        embed.add_field(name="メッセージ", value=f"{stats['messages'] if stats else 0:,}件", inline=True)
+        embed.add_field(name="リアクション", value=f"{stats['reactions'] if stats else 0:,}回", inline=True)
+        embed.set_thumbnail(url=target.display_avatar.url)
+        await interaction.response.send_message(embed=embed)
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(AchievementsCog(bot))

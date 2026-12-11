@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     -- 機能ON/OFF
     greetings_enabled BOOLEAN DEFAULT TRUE,
     calculator_enabled BOOLEAN DEFAULT TRUE,
+    achievements_enabled BOOLEAN DEFAULT FALSE,
+    achievement_channel_id BIGINT,
+    achievement_winner_role_id BIGINT,
 
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -70,6 +73,10 @@ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS reminder_channel_id BIGINT;
 
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS greetings_enabled BOOLEAN DEFAULT TRUE;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS calculator_enabled BOOLEAN DEFAULT TRUE;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS achievements_enabled BOOLEAN DEFAULT FALSE;
+ALTER TABLE guild_settings ALTER COLUMN achievements_enabled SET DEFAULT FALSE;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS achievement_channel_id BIGINT;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS achievement_winner_role_id BIGINT;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
 
 -- 旧 dice.py が同じテーブルに `enabled BOOLEAN NOT NULL`（デフォルト無し）を作っていた場合、
@@ -92,7 +99,9 @@ ALLOWED_COLUMNS = {
     "quiz_answer_timeout", "quiz_total_timeout", "quiz_channel_id",
     "reishou_channel_id", "mod_log_channel_id", "auto_mod_enabled",
     "eew_channel_id", "reminder_channel_id",
-    "greetings_enabled", "calculator_enabled",
+    "greetings_enabled", "calculator_enabled", "achievements_enabled",
+    "achievement_channel_id",
+    "achievement_winner_role_id",
 }
 
 # /setting clear で解除できる項目: 選択肢の値 → (カラム名, 表示名)
@@ -104,12 +113,15 @@ CLEARABLE = {
     "mod_log_channel": ("mod_log_channel_id", "モデレーションログ"),
     "eew_channel": ("eew_channel_id", "地震速報送信先"),
     "reminder_channel": ("reminder_channel_id", "リマインダー通知先"),
+    "achievement_channel": ("achievement_channel_id", "実績通知先"),
+    "achievement_winner_role": ("achievement_winner_role_id", "実績1位ロール"),
 }
 
 # 機能ON/OFF: 機能名 → カラム名
 FEATURE_COLUMNS = {
     "greetings": "greetings_enabled",
     "calculator": "calculator_enabled",
+    "achievements": "achievements_enabled",
 }
 
 
@@ -263,18 +275,28 @@ class SettingsCog(commands.Cog):
             return None
         return settings.get("reminder_channel_id")
 
+    async def get_achievement_config(self, guild_id: int) -> dict:
+        settings = await self.get_setting(guild_id) or {}
+        return {
+            "enabled": settings.get("achievements_enabled", False) is True,
+            "channel_id": settings.get("achievement_channel_id"),
+            "winner_role_id": settings.get("achievement_winner_role_id"),
+        }
+
     # 6. 機能ON/OFF（挨拶・電卓など）
     async def is_feature_enabled(self, guild_id: int, feature: str) -> bool:
-        """未設定のサーバーは有効扱い。DBに接続できない場合も有効扱い。"""
+        """未設定のサーバーでは実績機能を無効にして扱う。"""
         column = FEATURE_COLUMNS[feature]
+        default = feature != "achievements"
         try:
             settings = await self.get_setting(guild_id)
         except Exception as e:
             logger.warning(f"[SettingsCog] 機能設定の取得に失敗: {e}")
-            return True
+            return default
         if not settings:
-            return True
-        return settings.get(column) is not False
+            return default
+        value = settings.get(column)
+        return default if value is None else bool(value)
 
     # ==================================================
     # 🎛️ Slash Commands (/setting ...)
@@ -449,6 +471,47 @@ class SettingsCog(commands.Cog):
             ephemeral=True,
         )
 
+    # /setting achievement (実績通知と機能設定)
+    @setting_group.command(
+        name="achievement", description="実績機能と達成通知先を設定します"
+    )
+    @app_commands.describe(
+        enabled="実績機能を有効にするか",
+        channel="実績解除通知を送るチャンネル",
+        winner_role="実績数1位に付与するロール（/achievement_role で作成可能）",
+    )
+    @admin_or_owner(manage_guild=True)
+    async def setting_achievement(
+        self,
+        interaction: discord.Interaction,
+        enabled: bool | None = None,
+        channel: discord.TextChannel | None = None,
+        winner_role: discord.Role | None = None,
+    ):
+        if enabled is None and channel is None and winner_role is None:
+            await interaction.response.send_message(
+                "有効/無効、または通知先チャンネルを指定してください。", ephemeral=True
+            )
+            return
+        if not await self._db_ready(interaction):
+            return
+        await self._upsert(
+            interaction.guild_id,
+            achievements_enabled=enabled,
+            achievement_channel_id=channel.id if channel else None,
+            achievement_winner_role_id=winner_role.id if winner_role else None,
+        )
+        changes = []
+        if enabled is not None:
+            changes.append(f"実績機能: {'有効' if enabled else '無効'}")
+        if channel is not None:
+            changes.append(f"通知先: {channel.mention}")
+        if winner_role is not None:
+            changes.append(f"1位ロール: {winner_role.mention}")
+        await interaction.response.send_message(
+            "✅ 実績設定を更新しました。\n" + "\n".join(changes), ephemeral=True
+        )
+
     # --------------------------------------------------
     # /setting features (挨拶・電卓のON/OFF)  ※ダイスは /roll
     # --------------------------------------------------
@@ -544,6 +607,9 @@ class SettingsCog(commands.Cog):
         def ch_fmt(ch_id):
             return f"<#{ch_id}>" if ch_id else "未設定"
 
+        def role_fmt(role_id):
+            return f"<@&{role_id}>" if role_id else "未設定"
+
         def onoff(value, default=True):
             return "有効" if settings.get(value, default) is not False else "無効"
 
@@ -589,6 +655,7 @@ class SettingsCog(commands.Cog):
             value=(
                 f"挨拶への自動返信: {onoff('greetings_enabled')}\n"
                 f"自動計算: {onoff('calculator_enabled')}\n"
+                f"実績: {onoff('achievements_enabled')}（通知先: {ch_fmt(settings.get('achievement_channel_id'))} / 1位ロール: {role_fmt(settings.get('achievement_winner_role_id'))}）\n"
                 "ダイス: `/roll` で切り替え"
             ),
             inline=False,
