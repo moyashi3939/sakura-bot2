@@ -416,6 +416,8 @@ class AchievementsCog(commands.Cog):
             description=f"{mention}\n*達成条件：{condition}*",
             color=discord.Color.gold(),
         )
+        avatar_url = user.display_avatar.url if user else self.bot.user.display_avatar.url
+        embed.set_thumbnail(url=avatar_url)
         guild = self.bot.get_guild(guild_id)
         member_count = sum(not member.bot for member in guild.members) if guild and guild.members else 0
         percentage = ordinal / member_count * 100 if member_count else 0
