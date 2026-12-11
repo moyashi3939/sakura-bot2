@@ -384,7 +384,8 @@ class AchievementsCog(commands.Cog):
                     roller_id = message.reference.resolved.author.id
                 elif message.reference.message_id:
                     roller_id = self.message_owners.get(message.reference.message_id)
-            await self.record_dice_number(guild_id, roller_id or message.author.id, number)
+            if roller_id is not None:
+                await self.record_dice_number(guild_id, roller_id, number)
             return
 
         guess = message.content.strip()
@@ -392,6 +393,7 @@ class AchievementsCog(commands.Cog):
         if guess.isdigit():
             self.last_dice_result.pop(guild_id, None)
             if previous and previous[0] != message.author.id and int(guess) == previous[1]:
+                await self._unlock(guild_id, previous[0], "number_magic")
                 await self._unlock(guild_id, message.author.id, "number_magic")
             return
         if number is not None:
@@ -422,6 +424,7 @@ class AchievementsCog(commands.Cog):
             return
         previous = self.last_dice_result.get(guild_id)
         if previous and previous[0] != user_id and previous[1] == number:
+            await self._unlock(guild_id, previous[0], "number_magic")
             await self._unlock(guild_id, user_id, "number_magic")
         self.last_dice_result[guild_id] = (user_id, number)
 
