@@ -17,7 +17,7 @@ from utils.perms import admin_or_owner
 logger = logging.getLogger(__name__)
 
 ACHIEVEMENTS = {
-    "first_message": ("はじめの一歩", "サーバーで初めてメッセージを送る", "💬"),
+    "first_message": ("はじめの一歩", "実績機能を有効にした後、初めてメッセージを送る", "💬"),
     "messages_100": ("おしゃべり好き", "メッセージを100件送る", "🗨️"),
     "messages_500": ("常連さん", "メッセージを500件送る", "🧑‍🤝‍🧑"),
     "messages_1000": ("おしゃべりマスター", "メッセージを1,000件送る", "📣"),
@@ -84,10 +84,53 @@ def is_emoji_only(text: str) -> bool:
     return has_emoji and allowed
 
 
+class AchievementPaginator(discord.ui.View):
+    def __init__(self, pages: list[discord.Embed], owner_id: int):
+        super().__init__(timeout=180)
+        self.pages = pages
+        self.owner_id = owner_id
+        self.current_page = 0
+        self.message = None
+        self._update_buttons()
+
+    def _update_buttons(self):
+        self.previous_button.disabled = self.current_page == 0
+        self.next_button.disabled = self.current_page == len(self.pages) - 1
+        self.page_counter.label = f"{self.current_page + 1}/{len(self.pages)}"
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("このページ操作はコマンドを実行した人だけ操作できます。", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="前へ", style=discord.ButtonStyle.secondary)
+    async def previous_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.current_page -= 1
+        self._update_buttons()
+        await interaction.response.edit_message(embed=self.pages[self.current_page], view=self)
+
+    @discord.ui.button(label="1/1", style=discord.ButtonStyle.secondary, disabled=True)
+    async def page_counter(self, interaction: discord.Interaction, button: discord.ui.Button):
+        pass
+
+    @discord.ui.button(label="次へ", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.current_page += 1
+        self._update_buttons()
+        await interaction.response.edit_message(embed=self.pages[self.current_page], view=self)
+
+    async def on_timeout(self):
+        if self.message:
+            for item in self.children:
+                item.disabled = True
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
 class AchievementsCog(commands.Cog):
-    achievement_group = app_commands.Group(
-        name="achievement", description="実績ランキングと管理コマンド", guild_only=True
-    )
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -187,8 +230,7 @@ class AchievementsCog(commands.Cog):
     async def _record(self, guild_id: int, user_id: int, kind: str):
         column = "messages" if kind == "message" else "reactions"
         milestones = MESSAGE_MILESTONES if kind == "message" else REACTION_MILESTONES
-        unlocked_id = None
-        ordinal = None
+        newly_unlocked = []
         async with self.db_pool.acquire() as conn:
             count = await conn.fetchval(f"""
                 INSERT INTO achievement_stats (guild_id, user_id, {column})
@@ -197,8 +239,22 @@ class AchievementsCog(commands.Cog):
                 SET {column} = achievement_stats.{column} + 1
                 RETURNING {column}
             """, guild_id, user_id)
-            achievement_id = milestones.get(count)
-            if achievement_id:
+            candidates = []
+            if kind == "message":
+                first_message_unlocked = await conn.fetchval("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM sakura_achievement_unlocks
+                        WHERE guild_id=$1 AND user_id=$2 AND achievement_id='first_message'
+                    )
+                """, guild_id, user_id)
+                if not first_message_unlocked:
+                    candidates.append("first_message")
+            milestone = milestones.get(count)
+            if milestone and milestone not in candidates:
+                candidates.append(milestone)
+
+            for achievement_id in candidates:
+                ordinal = None
                 async with conn.transaction():
                     # Serialize the same achievement within a server so its ordinal is accurate.
                     await conn.fetchval(
@@ -211,14 +267,16 @@ class AchievementsCog(commands.Cog):
                         RETURNING achievement_id
                     """, guild_id, user_id, achievement_id)
                     if inserted:
-                        unlocked_id = achievement_id
                         ordinal = await conn.fetchval("""
                             SELECT COUNT(*) FROM sakura_achievement_unlocks
                             WHERE guild_id = $1 AND achievement_id = $2
                         """, guild_id, achievement_id)
+                if ordinal is not None:
+                    newly_unlocked.append((achievement_id, ordinal))
 
-        if unlocked_id:
-            await self._send_unlock_notice(guild_id, user_id, unlocked_id, ordinal)
+        for achievement_id, ordinal in newly_unlocked:
+            await self._send_unlock_notice(guild_id, user_id, achievement_id, ordinal)
+        if newly_unlocked:
             await self._sync_winner_role(guild_id)
 
     async def _unlock(self, guild_id: int, user_id: int, achievement_id: str):
@@ -665,7 +723,7 @@ class AchievementsCog(commands.Cog):
         except asyncio.CancelledError:
             pass
 
-    @achievement_group.command(name="ranking", description="実績の獲得数ランキングを表示します")
+    @app_commands.command(name="achievement_ranking", description="実績の獲得数ランキングを表示します")
     async def achievement_ranking(self, interaction: discord.Interaction):
         if interaction.guild_id is None:
             await interaction.response.send_message("サーバー内で使ってください。", ephemeral=True)
@@ -731,38 +789,77 @@ class AchievementsCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(name="achievements", description="自分やメンバーの実績を確認します")
-    @app_commands.describe(member="実績を見るメンバー（省略すると自分）")
+    @app_commands.command(name="achievement", description="このサーバーや指定メンバーの実績一覧を表示します")
+    @app_commands.guild_only()
+    @app_commands.describe(member="実績を見るメンバー（省略するとサーバー全体の達成状況）")
     async def achievements(self, interaction: discord.Interaction, member: discord.Member | None = None):
-        if interaction.guild_id is None:
+        guild = interaction.guild
+        if guild is None:
             await interaction.response.send_message("サーバー内で使ってください。", ephemeral=True)
             return
-        target = member or interaction.user
         async with self.db_pool.acquire() as conn:
-            stats = await conn.fetchrow("""
-                SELECT messages, reactions FROM achievement_stats
-                WHERE guild_id = $1 AND user_id = $2
-            """, interaction.guild_id, target.id)
-            unlocked = await conn.fetch("""
-                SELECT achievement_id FROM sakura_achievement_unlocks
-                WHERE guild_id = $1 AND user_id = $2 ORDER BY unlocked_at
-            """, interaction.guild_id, target.id)
+            global_rows = await conn.fetch("""
+                SELECT achievement_id, COUNT(*) AS achievers
+                FROM sakura_achievement_unlocks WHERE guild_id=$1
+                GROUP BY achievement_id
+            """, guild.id)
+            member_rows = []
+            stats = None
+            if member:
+                member_rows = await conn.fetch("""
+                    SELECT achievement_id FROM sakura_achievement_unlocks
+                    WHERE guild_id=$1 AND user_id=$2
+                """, guild.id, member.id)
+                stats = await conn.fetchrow("""
+                    SELECT messages, reactions FROM achievement_stats
+                    WHERE guild_id=$1 AND user_id=$2
+                """, guild.id, member.id)
 
-        unlocked_ids = {row["achievement_id"] for row in unlocked}
-        lines = []
-        for achievement_id, (title, description, emoji) in ACHIEVEMENTS.items():
-            if achievement_id == "secret_midnight" and achievement_id not in unlocked_ids:
-                lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
-            else:
-                lines.append(
-                    f"{emoji} {'🔓' if achievement_id in unlocked_ids else '🔒'} **{title}** — {description}"
-                )
-        embed = discord.Embed(title=f"🏅 {target.display_name}の実績", description="\n".join(lines), color=discord.Color.gold())
-        embed.add_field(name="達成数", value=f"{len(unlocked_ids)} / {len(ACHIEVEMENTS)}", inline=True)
-        embed.add_field(name="メッセージ", value=f"{stats['messages'] if stats else 0:,}件", inline=True)
-        embed.add_field(name="リアクション", value=f"{stats['reactions'] if stats else 0:,}回", inline=True)
-        embed.set_thumbnail(url=target.display_avatar.url)
-        await interaction.response.send_message(embed=embed)
+        server_achievers = {row["achievement_id"]: row["achievers"] for row in global_rows}
+        member_unlocked = {row["achievement_id"] for row in member_rows}
+        total = len(ACHIEVEMENTS)
+        progress = len(member_unlocked) if member else len(server_achievers)
+        chunks = list(ACHIEVEMENTS.items())
+        pages = []
+        for start in range(0, len(chunks), 10):
+            lines = []
+            for achievement_id, (title, condition, emoji) in chunks[start:start + 10]:
+                if member:
+                    is_unlocked = achievement_id in member_unlocked
+                    if achievement_id == "secret_midnight" and not is_unlocked:
+                        lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
+                    else:
+                        mark = "🔓" if is_unlocked else "🔒"
+                        lines.append(f"{emoji} {mark} **{title}** — {condition}")
+                else:
+                    achievers = server_achievers.get(achievement_id, 0)
+                    if achievement_id == "secret_midnight" and not achievers:
+                        lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
+                    elif achievers:
+                        lines.append(f"{emoji} 🏅 **{title}** — {condition}（達成者 {achievers}人）")
+                    else:
+                        lines.append(f"{emoji} 🔒 **{title}** — 達成条件: ？？？")
+
+            title = f"🏅 {member.display_name}の実績" if member else f"🏅 {guild.name}の実績"
+            embed = discord.Embed(
+                title=title,
+                description="\n".join(lines),
+                color=discord.Color.gold(),
+            )
+            embed.add_field(name="達成数", value=f"{progress} / {total}", inline=True)
+            if member:
+                embed.add_field(name="メッセージ", value=f"{stats['messages'] if stats else 0:,}件", inline=True)
+                embed.add_field(name="リアクション", value=f"{stats['reactions'] if stats else 0:,}回", inline=True)
+                embed.set_thumbnail(url=member.display_avatar.url)
+            elif guild.icon:
+                embed.set_thumbnail(url=guild.icon.url)
+            page_number = len(pages) + 1
+            embed.set_footer(text=f"{page_number}/{(total + 9) // 10}ページ • 1ページ10件")
+            pages.append(embed)
+
+        view = AchievementPaginator(pages, interaction.user.id)
+        await interaction.response.send_message(embed=pages[0], view=view)
+        view.message = await interaction.original_response()
 
 
 async def setup(bot: commands.Bot):

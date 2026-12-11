@@ -73,8 +73,8 @@ py -3 -m venv .venv
 | `/quiz`、`/janken play` | クイズ、じゃんけん |
 | `/omikuji`、`/roulette` | おみくじ、メンバー抽選 |
 | `/remind`、`/remind_weekly` | 1回または毎週のリマインダー |
-| `/achievements` | 自分または指定メンバーの実績・達成数 |
-| `/achievement ranking` | 実績獲得数ランキング |
+| `/achievement` | サーバー全体の実績状況。メンバー指定時はその人の解除状況も表示（10件ずつページ表示） |
+| `/achievement_ranking` | 実績獲得数ランキング |
 | `/achievement_role` | 実績数1位用ロールを作成・設定 |
 | `/mod ...` | モデレーション操作 |
 | `/setting ...` | サーバーごとの機能設定 |
@@ -90,6 +90,8 @@ py -3 -m venv .venv
 - `/setting achievement channel:#チャンネル` — 解除通知先を設定
 - `/setting achievement winner_role:@ロール` — 1位に付与する既存ロールを設定
 - `/achievement_role` — 実績1位用ロールを1つ作成し、自動付与を有効化
+- `/achievement` — サーバー内の誰かが解除した実績は達成条件を表示し、未解除の実績は条件を `？？？` と表示
+- `/achievement member:@メンバー` — 指定メンバーの解除済み実績から鍵マークを外して表示
 
 解除通知には実績名、条件、サーバー内の何人目か、取得率が表示されます。実績データはサーバーごとにPostgreSQLへ保存されます。
 
