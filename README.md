@@ -1,0 +1,104 @@
+# sakura-bot2
+
+`discord.py` で作られた、複数サーバー向けのDiscord Botです。スラッシュコマンドと `!skr_` 形式のプレフィックスコマンドに対応しています。
+
+## 主な機能
+
+- 発言数・VC時間の記録、レベルやランキング表示
+- じゃんけん、クイズ、ダイス、おみくじ、ルーレット
+- リマインダー、挨拶、自動計算
+- サーバー管理、モデレーション、ロール付与パネル
+- 地震速報の取得・通知
+- 実績の解除通知、達成状況・ランキング表示
+
+Cogは `cogs/` から起動時に自動で読み込まれます。DBを使うCogは、共有PostgreSQL接続を利用します。
+
+## 必要なもの
+
+- Python 3.10以降
+- Discord BotアプリケーションとBotトークン
+- PostgreSQLデータベース
+
+依存パッケージは `requirements.txt` にあります。
+
+## セットアップ（Windows）
+
+1. Discord Developer PortalでアプリケーションとBotを作成し、Botトークンを用意します。
+2. **Bot > Privileged Gateway Intents** で、次のIntentを有効にします。コードは `Intents.all()` を使用しています。
+   - Presence Intent
+   - Server Members Intent
+   - Message Content Intent
+3. OAuth2 URL Generatorで `bot` と `applications.commands` のスコープを選び、必要な権限を付けてBotをサーバーに招待します。必要な権限は有効にする機能に応じて設定してください。例: メッセージの表示・送信、埋め込みリンク、メッセージ履歴の閲覧、メッセージ管理、ロール管理、モデレーション。
+4. プロジェクトのルートに `.env` を作り、設定を記入します。
+
+```dotenv
+DISCORD_TOKEN=DiscordのBotトークン
+DATABASE_URL3=postgresql://ユーザー名:パスワード@ホスト:5432/データベース名
+
+# 任意: Botオーナーとして扱うDiscordユーザーID（カンマまたは空白区切り）
+OWNER_IDS=123456789012345678
+
+# 任意: リマインダーのタイムゾーン。既定値はAsia/Tokyo
+TZ_NAME=Asia/Tokyo
+
+# 任意: じゃんけん専用DB。省略するとDATABASE_URL3を使用
+# DATABASE_URL2=postgresql://ユーザー名:パスワード@ホスト:5432/データベース名
+```
+
+トークンやDBパスワードは共有・公開しないでください。`.env` をGitへコミットしないようにしてください。
+
+5. PowerShellでプロジェクトのルートに移動し、仮想環境を作って依存パッケージを入れます。
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+6. 同じルートからBotを起動します。
+
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+
+`main.py` は起動時にCogを読み込み、スラッシュコマンドを同期します。DBのテーブルや設定用カラムも各Cogの起動時に作成・更新されます。ログはコンソールと `logs/bot.log` に出力されます。
+
+## よく使うコマンド
+
+| コマンド | 内容 |
+| --- | --- |
+| `/help` | コマンド一覧 |
+| `/level`、`/rank` | 発言レベルとランキング |
+| `/vclevel`、`/vcrank` | VCレベルとランキング |
+| `/quiz`、`/janken play` | クイズ、じゃんけん |
+| `/omikuji`、`/roulette` | おみくじ、メンバー抽選 |
+| `/remind`、`/remind_weekly` | 1回または毎週のリマインダー |
+| `/achievements` | 自分または指定メンバーの実績・達成数 |
+| `/achievement ranking` | 実績獲得数ランキング |
+| `/achievement_role` | 実績数1位用ロールを作成・設定 |
+| `/mod ...` | モデレーション操作 |
+| `/setting ...` | サーバーごとの機能設定 |
+
+プレフィックスコマンドは `!skr_` で始まります。例: `!skr_help`、`!skr_ping`。
+
+### 実績の設定
+
+実績機能は既定でOFFです。サーバー管理者またはBotオーナーが設定できます。
+
+- `/setting achievement enabled:true` — 実績を有効化
+- `/setting achievement enabled:false` — 実績を無効化
+- `/setting achievement channel:#チャンネル` — 解除通知先を設定
+- `/setting achievement winner_role:@ロール` — 1位に付与する既存ロールを設定
+- `/achievement_role` — 実績1位用ロールを1つ作成し、自動付与を有効化
+
+解除通知には実績名、条件、サーバー内の何人目か、取得率が表示されます。実績データはサーバーごとにPostgreSQLへ保存されます。
+
+## 構成
+
+```text
+main.py          起動、イベント、ログ、Cog自動読み込み
+cogs/            Bot機能ごとのCog
+utils/db.py      共有PostgreSQL接続プール
+utils/perms.py   管理者・オーナー権限チェック
+requirements.txt Python依存パッケージ
+```
