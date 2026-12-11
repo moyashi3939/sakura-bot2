@@ -826,11 +826,12 @@ class AchievementsCog(commands.Cog):
             for achievement_id, (title, condition, emoji) in chunks[start:start + 10]:
                 if member:
                     is_unlocked = achievement_id in member_unlocked
-                    if achievement_id == "secret_midnight" and not is_unlocked:
+                    if not is_unlocked and achievement_id == "secret_midnight":
                         lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
+                    elif not is_unlocked:
+                        lines.append(f"{emoji} 🔒 **{title}** — 達成条件: ？？？")
                     else:
-                        mark = "🔓" if is_unlocked else "🔒"
-                        lines.append(f"{emoji} {mark} **{title}** — {condition}")
+                        lines.append(f"{emoji} 🔓 **{title}** — {condition}")
                 else:
                     achievers = server_achievers.get(achievement_id, 0)
                     if achievement_id == "secret_midnight" and not achievers:
