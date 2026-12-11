@@ -119,7 +119,7 @@ class AchievementsCog(commands.Cog):
             await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ")
             await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS shared_count BIGINT NOT NULL DEFAULT 0")
             await conn.execute("""
-                CREATE TABLE IF NOT EXISTS user_achievements (
+                CREATE TABLE IF NOT EXISTS sakura_achievement_unlocks (
                     guild_id BIGINT NOT NULL,
                     user_id BIGINT NOT NULL,
                     achievement_id TEXT NOT NULL,
@@ -127,6 +127,22 @@ class AchievementsCog(commands.Cog):
                     PRIMARY KEY (guild_id, user_id, achievement_id)
                 )
             """)
+            # Keep the achievement store isolated from unrelated tables that may share
+            # the generic name `user_achievements` in an existing database.
+            legacy_columns = await conn.fetch("""
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'user_achievements'
+            """)
+            legacy_column_names = {row["column_name"] for row in legacy_columns}
+            if {"guild_id", "user_id", "achievement_id"} <= legacy_column_names:
+                unlocked_at = "unlocked_at" if "unlocked_at" in legacy_column_names else "NOW()"
+                await conn.execute(f"""
+                    INSERT INTO sakura_achievement_unlocks (guild_id, user_id, achievement_id, unlocked_at)
+                    SELECT guild_id, user_id, achievement_id, {unlocked_at}
+                    FROM user_achievements
+                    WHERE guild_id IS NOT NULL AND user_id IS NOT NULL AND achievement_id IS NOT NULL
+                    ON CONFLICT DO NOTHING
+                """)
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS achievement_daily_reactions (
                     guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
@@ -190,14 +206,14 @@ class AchievementsCog(commands.Cog):
                         f"{guild_id}:{achievement_id}",
                     )
                     inserted = await conn.fetchval("""
-                        INSERT INTO user_achievements (guild_id, user_id, achievement_id)
+                        INSERT INTO sakura_achievement_unlocks (guild_id, user_id, achievement_id)
                         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
                         RETURNING achievement_id
                     """, guild_id, user_id, achievement_id)
                     if inserted:
                         unlocked_id = achievement_id
                         ordinal = await conn.fetchval("""
-                            SELECT COUNT(*) FROM user_achievements
+                            SELECT COUNT(*) FROM sakura_achievement_unlocks
                             WHERE guild_id = $1 AND achievement_id = $2
                         """, guild_id, achievement_id)
 
@@ -214,13 +230,13 @@ class AchievementsCog(commands.Cog):
                     f"{guild_id}:{achievement_id}",
                 )
                 inserted = await conn.fetchval("""
-                    INSERT INTO user_achievements (guild_id, user_id, achievement_id)
+                    INSERT INTO sakura_achievement_unlocks (guild_id, user_id, achievement_id)
                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
                     RETURNING achievement_id
                 """, guild_id, user_id, achievement_id)
                 if inserted:
                     ordinal = await conn.fetchval("""
-                        SELECT COUNT(*) FROM user_achievements
+                        SELECT COUNT(*) FROM sakura_achievement_unlocks
                         WHERE guild_id = $1 AND achievement_id = $2
                     """, guild_id, achievement_id)
         if ordinal is not None:
@@ -239,7 +255,7 @@ class AchievementsCog(commands.Cog):
             return
         async with self.db_pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT user_id, COUNT(*) AS total FROM user_achievements
+                SELECT user_id, COUNT(*) AS total FROM sakura_achievement_unlocks
                 WHERE guild_id=$1 GROUP BY user_id ORDER BY total DESC
             """, guild_id)
         top_count = rows[0]["total"] if rows else 0
@@ -655,7 +671,7 @@ class AchievementsCog(commands.Cog):
         async with self.db_pool.acquire() as conn:
             rows = await conn.fetch("""
                 SELECT user_id, COUNT(*) AS total, MIN(unlocked_at) AS first_unlocked
-                FROM user_achievements WHERE guild_id=$1
+                FROM sakura_achievement_unlocks WHERE guild_id=$1
                 GROUP BY user_id ORDER BY total DESC, first_unlocked ASC LIMIT 10
             """, interaction.guild_id)
         if not rows:
@@ -726,7 +742,7 @@ class AchievementsCog(commands.Cog):
                 WHERE guild_id = $1 AND user_id = $2
             """, interaction.guild_id, target.id)
             unlocked = await conn.fetch("""
-                SELECT achievement_id FROM user_achievements
+                SELECT achievement_id FROM sakura_achievement_unlocks
                 WHERE guild_id = $1 AND user_id = $2 ORDER BY unlocked_at
             """, interaction.guild_id, target.id)
 
