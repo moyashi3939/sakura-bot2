@@ -374,31 +374,56 @@ class AchievementsCog(commands.Cog):
         content = message.content + "\n" + "\n".join(
             embed.description or "" for embed in message.embeds
         )
+        number = self._extract_dice_number(content)
         if message.author.bot:
-            previous = self.last_dice_result.get(guild_id)
-        else:
-            previous = self.last_dice_result.pop(guild_id, None)
-            guess = message.content.strip()
-            if previous and guess.isdigit() and int(guess) == previous[1]:
-                await self._unlock(guild_id, message.author.id, "number_magic")
-
-        if not re.search(r"(?:\b\d{1,2}d\d{1,6}\b|\bccb\b|ダイス|サイコロ)", content, re.I):
+            if number is None:
+                return
+            roller_id = None
+            if isinstance(message.reference, discord.MessageReference):
+                if isinstance(message.reference.resolved, discord.Message):
+                    roller_id = message.reference.resolved.author.id
+                elif message.reference.message_id:
+                    roller_id = self.message_owners.get(message.reference.message_id)
+            await self.record_dice_number(guild_id, roller_id or message.author.id, number)
             return
+
+        guess = message.content.strip()
+        previous = self.last_dice_result.get(guild_id)
+        if guess.isdigit():
+            self.last_dice_result.pop(guild_id, None)
+            if previous and previous[0] != message.author.id and int(guess) == previous[1]:
+                await self._unlock(guild_id, message.author.id, "number_magic")
+            return
+        if number is not None:
+            await self.record_dice_number(guild_id, message.author.id, number)
+            return
+        # A roll command is only a request; its result arrives in the Bot's reply.
+        if re.search(r"(?:\b\d{1,2}d\d{1,6}\b|\bccb\b)", message.content, re.I):
+            return
+        self.last_dice_result.pop(guild_id, None)
+
+    @staticmethod
+    def _extract_dice_number(content: str) -> int | None:
+        if not re.search(r"(?:\b\d{1,2}d\d{1,6}\b|\bccb\b|ダイス|サイコロ)", content, re.I):
+            return None
         result = re.search(r"\[(\d{1,5})\]", content)
-        if not result:
-            bold_results = re.findall(r"➔\s*\*\*(\d{1,5})\*\*", content)
-            if bold_results:
-                number = int(bold_results[-1])
-            else:
-                expression_result = re.search(
-                    r"\b\d{1,2}d\d{1,6}\b\s*(?:=|:|→|➔)\s*(\d{1,5})", content, re.I
-                )
-                if not expression_result:
-                    return
-                number = int(expression_result.group(1))
-        else:
-            number = int(result.group(1))
-        self.last_dice_result[guild_id] = (message.author.id, number)
+        if result:
+            return int(result.group(1))
+        bold_results = re.findall(r"➔\s*\*\*(\d{1,5})\*\*", content)
+        if bold_results:
+            return int(bold_results[-1])
+        expression_result = re.search(
+            r"\b\d{1,2}d\d{1,6}\b\s*(?:=|:|→|➔)\s*(\d{1,5})", content, re.I
+        )
+        return int(expression_result.group(1)) if expression_result else None
+
+    async def record_dice_number(self, guild_id: int, user_id: int, number: int):
+        if not await self._is_enabled(guild_id):
+            return
+        previous = self.last_dice_result.get(guild_id)
+        if previous and previous[0] != user_id and previous[1] == number:
+            await self._unlock(guild_id, user_id, "number_magic")
+        self.last_dice_result[guild_id] = (user_id, number)
 
     async def _record_daily_activity(self, guild_id: int, user_id: int, day):
         async with self.db_pool.acquire() as conn:
@@ -788,6 +813,133 @@ class AchievementsCog(commands.Cog):
             f"🏆 {role.mention} を作成しました。実績数が最多のメンバーに自動で付与し、首位が変わると付け替えます。",
             ephemeral=True,
         )
+
+    @app_commands.command(name="achievement_grant", description="メンバーに実績を補填付与します（管理者・Botオーナー専用）")
+    @app_commands.guild_only()
+    @admin_or_owner()
+    @app_commands.describe(
+        achievement_id="付与する実績（入力して候補を検索）",
+        members="対象メンバーのメンションまたはID。複数はカンマ・空白区切り",
+    )
+    async def achievement_grant(
+        self, interaction: discord.Interaction, achievement_id: str, members: str
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("サーバー内で実行してください。", ephemeral=True)
+            return
+        if achievement_id not in ACHIEVEMENTS:
+            await interaction.response.send_message("実績が見つかりません。候補から選んでください。", ephemeral=True)
+            return
+
+        matches = re.findall(r"<@!?(\d{15,22})>|(?<!\d)(\d{15,22})(?!\d)", members)
+        cleaned = re.sub(r"<@!?\d{15,22}>|(?<!\d)\d{15,22}(?!\d)", " ", members)
+        if not matches or cleaned.strip(" ,\t\r\n"):
+            await interaction.response.send_message(
+                "対象はメンションまたはユーザーIDで指定してください。複数人はカンマか空白で区切れます。",
+                ephemeral=True,
+            )
+            return
+        user_ids = list(dict.fromkeys(int(mention_id or raw_id) for mention_id, raw_id in matches))
+        if len(user_ids) > 25:
+            await interaction.response.send_message("一度に指定できるのは25人までです。", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        target_members = []
+        missing_ids = []
+        for user_id in user_ids:
+            target = guild.get_member(user_id)
+            if target is None:
+                try:
+                    target = await guild.fetch_member(user_id)
+                except discord.NotFound:
+                    missing_ids.append(user_id)
+                    continue
+                except discord.HTTPException:
+                    await interaction.followup.send(
+                        "メンバー情報を取得できませんでした。", ephemeral=True
+                    )
+                    return
+            if not target.bot:
+                target_members.append(target)
+        if not target_members:
+            await interaction.followup.send(
+                "指定された中に付与対象のメンバーがいません。Botアカウントには実績を付与できません。",
+                ephemeral=True,
+            )
+            return
+
+        settings = self.bot.get_cog("SettingsCog")
+        config = await settings.get_achievement_config(guild.id) if settings else {}
+        channel_id = config.get("channel_id")
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        if channel is None and channel_id:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except discord.HTTPException:
+                channel = None
+        if channel is None or not hasattr(channel, "send"):
+            await interaction.followup.send(
+                "補填通知を送るチャンネルが未設定か、取得できません。先に `/setting achievement channel` で指定してください。",
+                ephemeral=True,
+            )
+            return
+
+        newly_granted = []
+        async with self.db_pool.acquire() as conn:
+            async with conn.transaction():
+                for target in target_members:
+                    inserted = await conn.fetchval("""
+                        INSERT INTO sakura_achievement_unlocks (guild_id, user_id, achievement_id)
+                        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+                        RETURNING user_id
+                    """, guild.id, target.id, achievement_id)
+                    if inserted:
+                        newly_granted.append(target)
+
+        if not newly_granted:
+            await interaction.followup.send("指定したメンバーは全員その実績を解除済みです。", ephemeral=True)
+            return
+
+        title, condition, emoji = ACHIEVEMENTS[achievement_id]
+        embed = discord.Embed(
+            title=f"{emoji} 実績解除 (補填)：{title}",
+            description=(
+                f"*達成条件：{condition}*\n\n"
+                f"**補填対象 ({len(newly_granted)}人)**\n"
+                + "\n".join(target.mention for target in newly_granted)
+            ),
+            color=discord.Color.gold(),
+        )
+        embed.set_footer(text=f"実施者: {interaction.user}")
+        embed.set_thumbnail(url=newly_granted[0].display_avatar.url)
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            logger.exception("補填実績通知の送信に失敗しました (guild=%s)", guild.id)
+            await interaction.followup.send(
+                f"{len(newly_granted)}人に実績を付与しましたが、通知を送信できませんでした。",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                f"{len(newly_granted)}人に実績を補填付与し、{channel.mention}へまとめて通知しました。"
+                + (f" 対象外のID: {', '.join(map(str, missing_ids))}" if missing_ids else ""),
+                ephemeral=True,
+            )
+        await self._sync_winner_role(guild.id)
+
+    @achievement_grant.autocomplete("achievement_id")
+    async def achievement_grant_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        query = current.casefold()
+        return [
+            app_commands.Choice(name=title, value=achievement_id)
+            for achievement_id, (title, _condition, _emoji) in ACHIEVEMENTS.items()
+            if query in title.casefold() or query in achievement_id.casefold()
+        ][:25]
 
     @app_commands.command(name="achievement", description="このサーバーや指定メンバーの実績一覧を表示します")
     @app_commands.guild_only()

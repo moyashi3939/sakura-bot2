@@ -168,6 +168,8 @@ class Dice(commands.Cog):
                 await achievement_cog.record_d100(message.guild.id, message.author.id, val <= 5)
             desc, color = self._eval_coc6(val, target, memo)
             await self._send_result(message, desc, is_secret, color)
+            if achievement_cog:
+                await achievement_cog.record_dice_number(message.guild.id, message.author.id, val)
             return
 
         # パターン3: 通常のダイスロール
@@ -218,6 +220,11 @@ class Dice(commands.Cog):
                     elif results[0] >= 96:
                         extra_res = " ➔ **致命的失敗 (ファンブル)**"
                         color = discord.Color.dark_gray()
+                    achievement_cog = self.bot.get_cog("AchievementsCog")
+                    if achievement_cog:
+                        await achievement_cog.record_d100(
+                            message.guild.id, message.author.id, results[0] <= 5
+                        )
 
                 if count > 1:
                     results_str = ", ".join(map(str, results))
@@ -228,6 +235,11 @@ class Dice(commands.Cog):
                     desc = f"**{dice_expr}{memo_str}**\n[{results[0]}]{mod_str} ➔ **{total}**{extra_res}"
 
                 await self._send_result(message, desc, is_secret, color)
+                achievement_cog = self.bot.get_cog("AchievementsCog")
+                if achievement_cog:
+                    await achievement_cog.record_dice_number(
+                        message.guild.id, message.author.id, total
+                    )
             except Exception:
                 pass
 

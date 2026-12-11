@@ -76,6 +76,7 @@ py -3 -m venv .venv
 | `/achievement` | サーバー全体の実績状況。メンバー指定時はその人の解除状況も表示（10件ずつページ表示） |
 | `/achievement_ranking` | 実績獲得数ランキング |
 | `/achievement_role` | 実績数1位用ロールを作成・設定 |
+| `/achievement_grant` | 管理者・Botオーナーが実績を補填付与 |
 | `/mod ...` | モデレーション操作 |
 | `/setting ...` | サーバーごとの機能設定 |
 
@@ -90,6 +91,7 @@ py -3 -m venv .venv
 - `/setting achievement channel:#チャンネル` — 解除通知先を設定
 - `/setting achievement winner_role:@ロール` — 1位に付与する既存ロールを設定
 - `/achievement_role` — 実績1位用ロールを1つ作成し、自動付与を有効化
+- `/achievement_grant` — 管理者またはBotオーナーが実績候補とメンバーのメンション/IDを指定。複数人へ一括補填すると通知Embedに全員の名前と「(補填)」をまとめて表示
 - `/achievement` — サーバー内の誰かが解除した実績は達成条件を表示し、未解除の実績は条件を `？？？` と表示
 - `/achievement member:@メンバー` — 指定メンバーの解除済み実績は条件を表示し、未達成の条件は `？？？` にする
 
