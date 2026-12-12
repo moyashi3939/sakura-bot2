@@ -274,6 +274,13 @@ class LevelingCog(commands.Cog):
                 )
 
                 if new_level > current_level:
+                    achievements = self.bot.get_cog("AchievementsCog")
+                    if achievements and hasattr(achievements, "check_rank_achievements"):
+                        await achievements.check_rank_achievements(
+                            guild_id, user_id, "text", new_level
+                        )
+
+                if new_level > current_level:
                     rank_name, _ = self.get_rank_info(new_level)
 
                     if isinstance(message.channel, discord.TextChannel):

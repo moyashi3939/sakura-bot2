@@ -53,6 +53,26 @@ ACHIEVEMENTS = {
     "streak_100": ("連続ログイン 100日", "100日連続で1日1回以上投稿する", "🏆"),
     "april_fools": ("嘘つきの祭典", "4月1日に「嘘」または「エイプリルフール」と投稿する", "🤥"),
     "christmas_voice": ("聖夜の通話", "12月25日にVCへ参加する", "🎄"),
+    "text_rank_bronze": ("青銅級への昇格", "発言ランクをBronze（青銅級）にする", "🗡️"),
+    "text_rank_silver": ("白銀級への昇格", "発言ランクをSilver（白銀級）にする", "⚔️"),
+    "text_rank_gold": ("黄金級への昇格", "発言ランクをGold（黄金級）にする", "🥇"),
+    "text_rank_platinum": ("白金級への昇格", "発言ランクをPlatinum（白金級）にする", "⚜️"),
+    "text_rank_mythril": ("神銀級への昇格", "発言ランクをMythril（神銀級）にする", "🔮"),
+    "text_rank_adamantite": ("金剛級への昇格", "発言ランクをAdamantite（金剛級）にする", "🛡️"),
+    "text_rank_legend": ("伝説の勇者", "発言ランクをLegend（伝説の勇者）にする", "👑"),
+    "text_rank_god": ("神への到達", "発言ランクをGod（神）にする", "🪽"),
+    "vc_rank_active": ("アクティブスピーカー", "VCランクをActive Speaker（アクティブ）にする", "🎧"),
+    "vc_rank_elite": ("エリート通話者", "VCランクをTalker Elite（エリート通話者）にする", "⭐"),
+    "vc_rank_legend": ("音の伝説", "VCランクをSound Legend（音の伝説）にする", "💎"),
+    "vc_rank_master": ("声の神", "VCランクをVoice Master（声の神）にする", "🎙️"),
+}
+TEXT_RANK_MILESTONES = {
+    5: "text_rank_bronze", 25: "text_rank_silver", 50: "text_rank_gold",
+    100: "text_rank_platinum", 200: "text_rank_mythril", 400: "text_rank_adamantite",
+    600: "text_rank_legend", 777: "text_rank_god",
+}
+VC_RANK_MILESTONES = {
+    50: "vc_rank_active", 150: "vc_rank_elite", 300: "vc_rank_legend", 500: "vc_rank_master",
 }
 MESSAGE_MILESTONES = {
     1: "first_message", 100: "messages_100", 500: "messages_500",
@@ -300,6 +320,124 @@ class AchievementsCog(commands.Cog):
         if ordinal is not None:
             await self._send_unlock_notice(guild_id, user_id, achievement_id, ordinal)
             await self._sync_winner_role(guild_id)
+
+    async def check_rank_achievements(self, guild_id: int, user_id: int, kind: str, level: int):
+        """Unlock achievements for each text or voice rank reached by a user."""
+        if not await self._is_enabled(guild_id):
+            return
+        milestones = TEXT_RANK_MILESTONES if kind == "text" else VC_RANK_MILESTONES
+        for required_level, achievement_id in milestones.items():
+            if level >= required_level:
+                await self._unlock(guild_id, user_id, achievement_id)
+
+    @app_commands.command(name="achievement_sync_ranks", description="既存のテキスト・VCランクを実績へ一括反映します")
+    @app_commands.guild_only()
+    @admin_or_owner()
+    async def achievement_sync_ranks(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("サーバー内で実行してください。", ephemeral=True)
+            return
+        if not await self._is_enabled(guild.id):
+            await interaction.response.send_message(
+                "実績機能がOFFです。先に `/setting achievement enabled:true` で有効にしてください。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        newly_unlocked: list[tuple[int, str]] = []
+        async with self.db_pool.acquire() as conn:
+            async with conn.transaction():
+                for table, level_column, milestones in (
+                    ("user_levels", "level", TEXT_RANK_MILESTONES),
+                    ("vc_user_levels", "vc_level", VC_RANK_MILESTONES),
+                ):
+                    rows = await conn.fetch(
+                        f"SELECT user_id, {level_column} AS level FROM {table} WHERE guild_id=$1",
+                        guild.id,
+                    )
+                    for row in rows:
+                        level = row["level"] or 1
+                        for required_level, achievement_id in milestones.items():
+                            if level >= required_level:
+                                inserted = await conn.fetchval("""
+                                    INSERT INTO sakura_achievement_unlocks (guild_id, user_id, achievement_id)
+                                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING achievement_id
+                                """, guild.id, row["user_id"], achievement_id)
+                                if inserted:
+                                    newly_unlocked.append((row["user_id"], achievement_id))
+
+        if newly_unlocked:
+            await self._sync_winner_role(guild.id)
+            channel_notice_sent = await self._send_bulk_rank_sync_notice(
+                guild.id, newly_unlocked
+            )
+        else:
+            channel_notice_sent = False
+        await interaction.followup.send(
+            f"ランク実績の一括反映が完了しました。新たに解除した実績: **{len(newly_unlocked)}件**。"
+            + ("指定チャンネルへまとめて通知しました。" if channel_notice_sent else
+               "指定チャンネルへ通知できませんでした。チャンネル設定とBotの送信権限を確認してください。" if newly_unlocked else
+               "新たに反映する実績はありませんでした。"),
+            ephemeral=True,
+        )
+
+    async def _send_bulk_rank_sync_notice(
+        self, guild_id: int, unlocks: list[tuple[int, str]]
+    ) -> bool:
+        settings = self.bot.get_cog("SettingsCog")
+        if not settings:
+            return False
+        config = await settings.get_achievement_config(guild_id)
+        channel_id = config.get("channel_id")
+        if not channel_id:
+            return False
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except discord.HTTPException:
+                logger.exception("実績一括通知先を取得できません: %s", channel_id)
+                return False
+        if not hasattr(channel, "send"):
+            return False
+
+        by_achievement: dict[str, list[int]] = {}
+        for user_id, achievement_id in unlocks:
+            by_achievement.setdefault(achievement_id, []).append(user_id)
+
+        try:
+            for achievement_id, user_ids in by_achievement.items():
+                title, condition, emoji = ACHIEVEMENTS[achievement_id]
+                prefix = f"*達成条件：{condition}*\n\n**達成者 ({len(user_ids)}人)**\n"
+                chunks: list[str] = []
+                current = prefix
+                for user_id in user_ids:
+                    line = f"<@{user_id}>\n"
+                    if len(current) + len(line) > 3500 and current != prefix:
+                        chunks.append(current.rstrip())
+                        current = prefix
+                    current += line
+                chunks.append(current.rstrip())
+
+                for index, description in enumerate(chunks, start=1):
+                    embed = discord.Embed(
+                        title=f"{emoji} {title}（ランク実績の一括反映）",
+                        description=description,
+                        color=discord.Color.gold(),
+                    )
+                    embed.set_footer(
+                        text=f"この実績の新規解除 {len(user_ids)}人 | {index}/{len(chunks)}"
+                    )
+                    await channel.send(
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+        except discord.HTTPException:
+            logger.exception("実績ランク一括通知の送信に失敗しました (guild=%s)", guild_id)
+            return False
+        return True
 
     async def _sync_winner_role(self, guild_id: int):
         settings = self.bot.get_cog("SettingsCog")

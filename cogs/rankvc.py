@@ -262,6 +262,13 @@ class IndependentVoiceLevelCog(commands.Cog):
                     datetime.now(timezone.utc),
                 )
 
+                if new_level > current_level:
+                    achievements = self.bot.get_cog("AchievementsCog")
+                    if achievements and hasattr(achievements, "check_rank_achievements"):
+                        await achievements.check_rank_achievements(
+                            guild_id, user_id, "vc", new_level
+                        )
+
                 if new_level > current_level and member:
                     guild = member.guild
                     rank_name, _ = self._get_vc_rank(new_level)

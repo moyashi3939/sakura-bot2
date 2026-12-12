@@ -77,6 +77,7 @@ py -3 -m venv .venv
 | `/achievement_ranking` | 実績獲得数ランキング |
 | `/achievement_role` | 実績数1位用ロールを作成・設定 |
 | `/achievement_grant` | 管理者・Botオーナーが実績を補填付与 |
+| `/achievement_sync_ranks` | 管理者・Botオーナーが既存のテキスト/VCランクを実績へ一括反映（実績機能ON時） |
 | `/mod ...` | モデレーション操作 |
 | `/setting ...` | サーバーごとの機能設定 |
 
@@ -96,6 +97,8 @@ py -3 -m venv .venv
 - `/achievement member:@メンバー` — 指定メンバーの解除済み実績は条件を表示し、未達成の条件は `？？？` にする
 
 解除通知には実績名、条件、サーバー内の何人目か、取得率が表示されます。実績データはサーバーごとにPostgreSQLへ保存されます。
+
+テキストランク（Bronze〜God）とVCランク（Active Speaker〜Voice Master）への昇格で、それぞれ対応する実績を解除します。実績機能を有効にすると以降の昇格を自動判定します。既存ランクも反映する場合は、実績機能をONにしてから `/achievement_sync_ranks` を実行してください。一括反映時は実績ごとに達成者をまとめて設定チャンネルへ通知し、実績一覧とランキングにも記録します。
 
 ## 構成
 
