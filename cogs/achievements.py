@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from utils.db import get_pool
 from utils.perms import admin_or_owner
+from utils.ranking_view import ShowLowerRanking
 
 logger = logging.getLogger(__name__)
 
@@ -898,18 +899,22 @@ class AchievementsCog(commands.Cog):
             rows = await conn.fetch("""
                 SELECT user_id, COUNT(*) AS total, MIN(unlocked_at) AS first_unlocked
                 FROM sakura_achievement_unlocks WHERE guild_id=$1
-                GROUP BY user_id ORDER BY total DESC, first_unlocked ASC LIMIT 10
+                GROUP BY user_id ORDER BY total DESC, first_unlocked ASC
             """, interaction.guild_id)
         if not rows:
             description = "まだ実績を獲得したメンバーはいません。"
         else:
             medals = ("🥇", "🥈", "🥉")
-            description = "\n".join(
+            ranking_lines = [
                 f"{medals[i] if i < 3 else f'{i + 1}.'} <@{row['user_id']}> — **{row['total']} / {len(ACHIEVEMENTS)}**"
                 for i, row in enumerate(rows)
-            )
+            ]
+            description = "\n".join(ranking_lines[:10])
         embed = discord.Embed(title="🏆 実績獲得数ランキング", description=description, color=discord.Color.gold())
-        await interaction.response.send_message(embed=embed)
+        view = ShowLowerRanking(
+            ranking_lines[10:], "🏆 実績獲得数ランキング（11位以下）"
+        ) if rows and len(ranking_lines) > 10 else None
+        await interaction.response.send_message(embed=embed, view=view)
 
     @app_commands.command(name="achievement_role", description="実績数1位ロールを作成して自動付与します")
     @app_commands.guild_only()

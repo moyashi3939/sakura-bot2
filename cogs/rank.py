@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
+import math
 import os
 import random
 from typing import TYPE_CHECKING, Optional
@@ -11,6 +12,7 @@ from discord.ext import commands
 
 from utils.db import get_pool
 from utils.perms import admin_or_owner
+from utils.ranking_view import ShowLowerRanking
 
 if TYPE_CHECKING:
     import asyncpg
@@ -376,6 +378,56 @@ class LevelingCog(commands.Cog):
 
         await interaction.response.send_message(embed=embed)
 
+    @app_commands.command(
+        name="level_goal",
+        description="目標レベルまでに必要なXPと発言数の目安を計算します",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        target_level="到達したい発言レベル（2〜10000）",
+        target_user="対象メンバー（省略すると自分）",
+    )
+    async def level_goal(
+        self,
+        interaction: discord.Interaction,
+        target_level: app_commands.Range[int, 2, 10000],
+        target_user: discord.Member | None = None,
+    ):
+        guild = interaction.guild
+        if not guild or not self.db_pool:
+            await interaction.response.send_message("サーバー内で使用してください。", ephemeral=True)
+            return
+        user = target_user or interaction.user
+        async with self.db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT xp, level FROM user_levels WHERE guild_id=$1 AND user_id=$2",
+                guild.id, user.id,
+            )
+        current_xp = row["xp"] if row else 0
+        current_level = row["level"] if row else 1
+        required_total_xp = math.ceil(100 * ((target_level - 1) ** 1.5))
+        remaining_xp = max(0, required_total_xp - current_xp)
+        min_messages = math.ceil(remaining_xp / 30) if remaining_xp else 0
+        average_messages = math.ceil(remaining_xp / 20) if remaining_xp else 0
+        max_messages = math.ceil(remaining_xp / 10) if remaining_xp else 0
+        rank_name, color = self.get_rank_info(target_level)
+
+        embed = discord.Embed(
+            title=f"📈 {user.display_name} の発言レベル目標",
+            color=color,
+        )
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.add_field(name="現在", value=f"Lv.{current_level} / {current_xp:,} XP", inline=True)
+        embed.add_field(name="目標", value=f"Lv.{target_level}（{rank_name}）", inline=True)
+        embed.add_field(name="必要XP", value=f"あと **{remaining_xp:,} XP**\n目標到達の累計: {required_total_xp:,} XP", inline=False)
+        embed.add_field(
+            name="発言数の目安",
+            value=f"平均約 **{average_messages:,}回**（約 {min_messages:,}〜{max_messages:,}回）",
+            inline=False,
+        )
+        embed.set_footer(text="1回のXP獲得を10〜30 XP（平均20 XP）として計算。XP付与対象の発言数です。")
+        await interaction.response.send_message(embed=embed)
+
     # --- /rank コマンド ---
     @app_commands.command(
         name="rank",
@@ -397,8 +449,7 @@ class LevelingCog(commands.Cog):
                 SELECT user_id, xp, level 
                 FROM user_levels 
                 WHERE guild_id = $1 
-                ORDER BY xp DESC 
-                LIMIT 10
+                ORDER BY xp DESC
             """,
                 guild.id,
             )
@@ -433,8 +484,11 @@ class LevelingCog(commands.Cog):
                 f"{medal} **{user_name}** - Lv.{level} ({rank_name}) | `{xp} XP`"
             )
 
-        embed.description = "\n".join(rank_list)
-        await interaction.followup.send(embed=embed)
+        embed.description = "\n".join(rank_list[:10])
+        view = ShowLowerRanking(
+            rank_list[10:], f"🏆 {guild.name} の発言数ランキング（11位以下）"
+        ) if len(rank_list) > 10 else None
+        await interaction.followup.send(embed=embed, view=view)
 
     # --- /role コマンド (管理者限定) ---
     @app_commands.command(

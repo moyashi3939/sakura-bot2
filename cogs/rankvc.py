@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
+import math
 import random
 from typing import TYPE_CHECKING, Optional
 
@@ -10,6 +11,7 @@ from discord.ext import commands, tasks
 
 from utils.db import get_pool
 from utils.perms import admin_or_owner
+from utils.ranking_view import ShowLowerRanking
 
 if TYPE_CHECKING:
     import asyncpg
@@ -432,6 +434,56 @@ class IndependentVoiceLevelCog(commands.Cog):
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(
+        name="vclevel_goal",
+        description="目標VCレベルまでに必要なXPと通話時間の目安を計算します",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        target_level="到達したいVCレベル（2〜10000）",
+        target="対象メンバー（省略すると自分）",
+    )
+    async def vclevel_goal(
+        self,
+        interaction: discord.Interaction,
+        target_level: app_commands.Range[int, 2, 10000],
+        target: discord.Member | None = None,
+    ):
+        guild = interaction.guild
+        if not guild or not self.db_pool:
+            await interaction.response.send_message("サーバー内で使用してください。", ephemeral=True)
+            return
+        user = target or interaction.user
+        async with self.db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT vc_xp, vc_level FROM vc_user_levels WHERE guild_id=$1 AND user_id=$2",
+                guild.id, user.id,
+            )
+        current_xp = row["vc_xp"] if row else 0
+        current_level = row["vc_level"] if row else 1
+        required_total_xp = math.ceil(60 * ((target_level - 1) ** 1.4))
+        remaining_xp = max(0, required_total_xp - current_xp)
+        min_minutes = math.ceil(remaining_xp / 6) if remaining_xp else 0
+        average_minutes = math.ceil(remaining_xp / 4.5) if remaining_xp else 0
+        max_minutes = math.ceil(remaining_xp / 3) if remaining_xp else 0
+        rank_name, color = self._get_vc_rank(target_level)
+
+        embed = discord.Embed(
+            title=f"🎙️ {user.display_name} のVCレベル目標",
+            color=color,
+        )
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.add_field(name="現在", value=f"Lv.{current_level} / {current_xp:,} XP", inline=True)
+        embed.add_field(name="目標", value=f"Lv.{target_level}（{rank_name}）", inline=True)
+        embed.add_field(name="必要XP", value=f"あと **{remaining_xp:,} XP**\n目標到達の累計: {required_total_xp:,} XP", inline=False)
+        embed.add_field(
+            name="通話時間の目安",
+            value=f"平均約 **{average_minutes:,}分**（約 {min_minutes:,}〜{max_minutes:,}分）",
+            inline=False,
+        )
+        embed.set_footer(text="VC XPを1分あたり3〜6 XP（平均4.5 XP）として計算。VC XP獲得条件中の時間です。")
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(
         name="vcrank",
         description="このサーバーのVC通話時間ランキングTOP10を表示します",
     )
@@ -451,7 +503,6 @@ class IndependentVoiceLevelCog(commands.Cog):
                 FROM vc_user_levels
                 WHERE guild_id = $1
                 ORDER BY vc_xp DESC
-                LIMIT 10
                 """,
                 interaction.guild.id,
             )
@@ -481,8 +532,11 @@ class IndependentVoiceLevelCog(commands.Cog):
             )
             lines.append(f"{medal} **{name}** - Lv.{r['vc_level']} ({r_name}) | `{r['vc_xp']} XP`")
 
-        embed.description = "\n".join(lines)
-        await interaction.followup.send(embed=embed)
+        embed.description = "\n".join(lines[:10])
+        view = ShowLowerRanking(
+            lines[10:], f"🏆 {interaction.guild.name} - VC通話ランキング（11位以下）"
+        ) if len(lines) > 10 else None
+        await interaction.followup.send(embed=embed, view=view)
 
     @app_commands.command(
         name="sync_vc_roles",

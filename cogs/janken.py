@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.db import get_pool
+from utils.ranking_view import ShowLowerRanking
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ async def record_result(pool: asyncpg.Pool, user: discord.User | discord.Member,
         await conn.execute(query, user.id)
 
 
-async def get_top_rankings(pool: asyncpg.Pool, limit: int = 10):
+async def get_top_rankings(pool: asyncpg.Pool, limit: int | None = 10):
     """
     合計得点（勝ち2点, 引き分け1点, 負け-1点）でソートしてランキングを取得する。
     同点の場合は勝利数が多い順にソート。
@@ -79,9 +80,11 @@ async def get_top_rankings(pool: asyncpg.Pool, limit: int = 10):
                 (wins * 2 + draws * 1 - losses * 1) AS points
             FROM janken_stats
             ORDER BY points DESC, wins DESC
-            LIMIT $1;
         """
-        rows = await conn.fetch(query, limit)
+        if limit is None:
+            rows = await conn.fetch(query)
+        else:
+            rows = await conn.fetch(query + " LIMIT $1", limit)
         return rows
 
 
@@ -379,7 +382,7 @@ class JankenCog(commands.Cog):
         await interaction.response.defer()
 
         try:
-            rows = await get_top_rankings(self.pool, limit=10)
+            rows = await get_top_rankings(self.pool, limit=None)
 
             if not rows:
                 await interaction.followup.send(
@@ -394,6 +397,7 @@ class JankenCog(commands.Cog):
             )
 
             rank_text = ""
+            lower_entries = []
             for i, row in enumerate(rows, start=1):
                 user_id = row["user_id"]
                 wins = row["wins"]
@@ -406,15 +410,26 @@ class JankenCog(commands.Cog):
 
                 badge = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`#{i:2d}`")
 
-                rank_text += (
+                entry = (
                     f"{badge} **{user_name}** — **{points} Pt**\n"
-                    f"┗ `{wins}勝` / `{draws}分` / `{losses}敗`\n\n"
+                    f"┗ `{wins}勝` / `{draws}分` / `{losses}敗`"
                 )
+                if i <= 10:
+                    rank_text += entry + "\n\n"
+                else:
+                    lower_entries.append(entry)
 
             embed.add_field(name="順位一覧", value=rank_text, inline=False)
             embed.set_footer(text="対戦を重ねてポイントをためよう！")
 
-            await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            view = ShowLowerRanking(
+                lower_entries, "🏆 じゃんけんポイントランキング（11位以下）"
+            ) if lower_entries else None
+            await interaction.followup.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         except Exception:
             logger.exception("ランキング取得エラー")
