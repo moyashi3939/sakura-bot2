@@ -154,23 +154,36 @@ class MusicTagsCog(commands.Cog):
         if not matched_tags:
             return
 
-        newly_unlocked = []
+        newly_unlocked: list[tuple[str, int]] = []
         async with self.db_pool.acquire() as conn:
             for tag_id in matched_tags:
-                inserted = await conn.fetchval("""
-                    INSERT INTO sakura_music_tag_unlocks (guild_id, user_id, tag_id)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT DO NOTHING
-                    RETURNING tag_id
-                """, message.guild.id, message.author.id, tag_id)
-                if inserted:
-                    newly_unlocked.append(tag_id)
+                async with conn.transaction():
+                    await conn.fetchval(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        f"{message.guild.id}:music:{tag_id}",
+                    )
+                    inserted = await conn.fetchval("""
+                        INSERT INTO sakura_music_tag_unlocks (guild_id, user_id, tag_id)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT DO NOTHING
+                        RETURNING tag_id
+                    """, message.guild.id, message.author.id, tag_id)
+                    if inserted:
+                        ordinal = await conn.fetchval("""
+                            SELECT COUNT(*) FROM sakura_music_tag_unlocks
+                            WHERE guild_id=$1 AND tag_id=$2
+                        """, message.guild.id, tag_id)
+                        newly_unlocked.append((tag_id, ordinal))
 
         if newly_unlocked:
             await self._send_unlock_notice(message, newly_unlocked)
 
-    async def _send_unlock_notice(self, message: discord.Message, tag_ids: list[str]):
+    async def _send_unlock_notice(
+        self, message: discord.Message, unlocks: list[tuple[str, int]]
+    ):
         settings = self.bot.get_cog("SettingsCog")
+        if not settings:
+            return
         config = await settings.get_music_tag_config(message.guild.id)
         channel_id = config.get("channel_id")
         channel = self.bot.get_channel(channel_id) if channel_id else None
@@ -183,22 +196,25 @@ class MusicTagsCog(commands.Cog):
         if channel is None or not hasattr(channel, "send"):
             return
 
-        embed = discord.Embed(
-            title="🎵 音ゲータグを獲得！",
-            description=f"{message.author.mention} が新しいタグを獲得しました。",
-            color=discord.Color.from_rgb(255, 105, 180),
-        )
-        for tag_id in tag_ids:
+        member_count = sum(not member.bot for member in message.guild.members)
+        for tag_id, ordinal in unlocks:
             name, condition, emoji = MUSIC_TAGS[tag_id]
-            embed.add_field(name=f"{emoji} {name}", value=condition, inline=False)
-        embed.set_thumbnail(url=message.author.display_avatar.url)
-        try:
-            await channel.send(
-                embed=embed,
-                allowed_mentions=discord.AllowedMentions(users=False),
+            embed = discord.Embed(
+                title=f"{emoji} 実績解除：{name}",
+                description=f"{message.author.mention}\n*達成条件：{condition}*",
+                color=discord.Color.gold(),
             )
-        except discord.HTTPException:
-            logger.exception("音ゲータグ獲得通知の送信に失敗しました (guild=%s)", message.guild.id)
+            embed.set_thumbnail(url=message.author.display_avatar.url)
+            percentage = ordinal / member_count * 100 if member_count else 0
+            embed.add_field(name="取得率", value=f"{percentage:.1f}%", inline=True)
+            embed.set_footer(text=f"このサーバーで{ordinal}人目の達成者")
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException:
+                logger.exception(
+                    "音ゲータグ獲得通知の送信に失敗しました (guild=%s, tag=%s)",
+                    message.guild.id, tag_id,
+                )
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(MusicTagsCog(bot))
