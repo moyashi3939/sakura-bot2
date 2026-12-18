@@ -75,7 +75,7 @@ py -3 -m venv .venv
 | `/quiz`、`/janken play` | クイズ、じゃんけん |
 | `/omikuji`、`/roulette` | おみくじ、メンバー抽選 |
 | `/remind`、`/remind_weekly` | 1回または毎週のリマインダー |
-| `/achievement` | サーバー全体の実績状況。メンバー指定時はその人の解除状況も表示（10件ずつページ表示） |
+| `/achievement` | 実績・音ゲータグの獲得状況を表示。カテゴリと達成状態を選択可能 |
 | `/achievement_ranking` | 実績獲得数ランキング |
 | `/achievement_role` | 実績数1位用ロールを作成・設定 |
 | `/achievement_grant` | 管理者・Botオーナーが実績を補填付与 |
@@ -95,14 +95,20 @@ py -3 -m venv .venv
 - `/setting achievement enabled:false` — 実績を無効化
 - `/setting achievement channel:#チャンネル` — 解除通知先を設定
 - `/setting achievement winner_role:@ロール` — 1位に付与する既存ロールを設定
+- `/setting music_tags enabled:true` — 音ゲータグを有効化（初期状態はOFF）
+- `/setting music_tags enabled:false` — 音ゲータグを無効化
 - `/achievement_role` — 実績1位用ロールを1つ作成し、自動付与を有効化
 - `/achievement_grant` — 管理者またはBotオーナーが実績候補とメンバーのメンション/IDを指定。複数人へ一括補填すると通知Embedに全員の名前と「(補填)」をまとめて表示
-- `/achievement` — サーバー内の誰かが解除した実績は達成条件を表示し、未解除の実績は条件を `？？？` と表示
-- `/achievement member:@メンバー` — 指定メンバーの解除済み実績は条件を表示し、未達成の条件は `？？？` にする
+- `/achievement` — カテゴリを「実績」または「音ゲータグ」から選択。達成済み・未達成の絞り込みとページ送りに対応
+- `/achievement member:@メンバー` — 指定メンバーの獲得状況を表示
 
 解除通知には実績名、条件、サーバー内の何人目か、取得率が表示されます。実績データはサーバーごとにPostgreSQLへ保存されます。
 
 テキストランク（Bronze〜God）とVCランク（Active Speaker〜Voice Master）への昇格で、それぞれ対応する実績を解除します。実績機能を有効にすると以降の昇格を自動判定します。既存ランクも反映する場合は、実績機能をONにしてから `/achievement_sync_ranks` を実行してください。一括反映時は実績ごとに達成者をまとめて設定チャンネルへ通知し、実績一覧とランキングにも記録します。
+
+音ゲータグはサーバーごとにON/OFFでき、初期状態はOFFです。管理者またはBotオーナーが `/setting music_tags enabled:true` で有効化します。獲得通知には実績と同じチャンネル（`/setting achievement channel`）を使い、`/achievement` のカテゴリから獲得状況を確認できます。
+
+音ゲータグには「さいたま2000」を含む発言で獲得する「今日のご飯は？」と、指定された2曲のペアを同じ発言に含める（一般的な略称も対応）「やっぱxi・削除なんだよね」を追加しています。
 
 ## 構成
 

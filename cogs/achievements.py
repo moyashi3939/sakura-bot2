@@ -14,6 +14,7 @@ from discord.ext import commands
 from utils.db import get_pool
 from utils.perms import admin_or_owner
 from utils.ranking_view import ShowLowerRanking
+from cogs.music_tags import MUSIC_TAGS
 
 logger = logging.getLogger(__name__)
 
@@ -106,40 +107,143 @@ def is_emoji_only(text: str) -> bool:
 
 
 class AchievementPaginator(discord.ui.View):
-    def __init__(self, pages: list[discord.Embed], owner_id: int):
+    FILTERS = (
+        ("all", "ぜんぶ", "このカテゴリの項目をすべて表示"),
+        ("achieved", "達成済", "すでに獲得したものだけ"),
+        ("unachieved", "未達成（ぜんぶ）", "未獲得のもの。条件が伏せられたものも含む"),
+        ("unachieved_known", "未達成（条件判明済み）", "未獲得で、条件が判明しているものだけ"),
+    )
+
+    def __init__(
+        self,
+        datasets: dict[str, dict],
+        owner_id: int,
+        category: str = "achievements",
+    ):
         super().__init__(timeout=180)
-        self.pages = pages
+        self.datasets = datasets
         self.owner_id = owner_id
         self.current_page = 0
         self.message = None
-        self._update_buttons()
+        self.category = category
+        self.filter_key = "all"
+        self.category_select = discord.ui.Select(
+            placeholder="カテゴリを選ぶ",
+            options=[
+                discord.SelectOption(label="通常", value="achievements", emoji="🏅"),
+                discord.SelectOption(label="音ゲー", value="music_tags", emoji="🎵"),
+            ],
+            row=1,
+        )
+        self.category_select.callback = self._select_category
+        self.filter_select = discord.ui.Select(
+            placeholder="ぜんぶ",
+            options=[
+                discord.SelectOption(label=label, value=value, description=description)
+                for value, label, description in self.FILTERS
+            ],
+            row=2,
+        )
+        self.filter_select.callback = self._select_filter
+        self.previous_button = discord.ui.Button(
+            label="◀ 前", style=discord.ButtonStyle.secondary, row=0
+        )
+        self.previous_button.callback = self._previous
+        self.page_counter = discord.ui.Button(
+            label="1/1", style=discord.ButtonStyle.secondary, disabled=True, row=0
+        )
+        self.next_button = discord.ui.Button(
+            label="次 ▶", style=discord.ButtonStyle.secondary, row=0
+        )
+        self.next_button.callback = self._next
+        self.add_item(self.category_select)
+        self.add_item(self.filter_select)
+        self.add_item(self.previous_button)
+        self.add_item(self.page_counter)
+        self.add_item(self.next_button)
+        self._update_components()
 
-    def _update_buttons(self):
+    def _filtered_entries(self) -> list[dict]:
+        entries = self.datasets[self.category]["entries"]
+        if self.filter_key == "achieved":
+            return [entry for entry in entries if entry["achieved"]]
+        if self.filter_key == "unachieved":
+            return [entry for entry in entries if not entry["achieved"]]
+        if self.filter_key == "unachieved_known":
+            return [
+                entry for entry in entries
+                if not entry["achieved"] and entry["known"]
+            ]
+        return entries
+
+    def _update_components(self):
+        for option in self.category_select.options:
+            option.default = option.value == self.category
+        for option in self.filter_select.options:
+            option.default = option.value == self.filter_key
+        selected_filter = next(
+            label for value, label, _description in self.FILTERS
+            if value == self.filter_key
+        )
+        self.filter_select.placeholder = selected_filter
+        entries = self._filtered_entries()
+        last_page = max(0, (len(entries) - 1) // 10)
         self.previous_button.disabled = self.current_page == 0
-        self.next_button.disabled = self.current_page == len(self.pages) - 1
-        self.page_counter.label = f"{self.current_page + 1}/{len(self.pages)}"
+        self.next_button.disabled = self.current_page >= last_page
+        self.page_counter.label = f"{self.current_page + 1}/{last_page + 1}"
+
+    def make_embed(self) -> discord.Embed:
+        dataset = self.datasets[self.category]
+        entries = self._filtered_entries()
+        start = self.current_page * 10
+        page_entries = entries[start : start + 10]
+        lines = [entry["line"] for entry in page_entries]
+        if not lines:
+            lines = ["条件に合う項目はありません。"]
+        embed = discord.Embed(
+            title=dataset["title"],
+            description="\n".join(lines),
+            color=dataset["color"],
+        )
+        for field_name, field_value in dataset.get("fields", []):
+            embed.add_field(name=field_name, value=field_value, inline=True)
+        if dataset.get("thumbnail"):
+            embed.set_thumbnail(url=dataset["thumbnail"])
+        page_count = max(1, (len(entries) + 9) // 10)
+        embed.set_footer(
+            text=f"{self.current_page + 1}/{page_count}ページ • 1ページ10件"
+        )
+        return embed
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("このページ操作はコマンドを実行した人だけ操作できます。", ephemeral=True)
+            await interaction.response.send_message(
+                "この表示はコマンドを実行した人だけ操作できます。", ephemeral=True
+            )
             return False
         return True
 
-    @discord.ui.button(label="前へ", style=discord.ButtonStyle.secondary)
-    async def previous_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _select_category(self, interaction: discord.Interaction):
+        self.category = self.category_select.values[0]
+        self.current_page = 0
+        self._update_components()
+        await interaction.response.edit_message(embed=self.make_embed(), view=self)
+
+    async def _select_filter(self, interaction: discord.Interaction):
+        self.filter_key = self.filter_select.values[0]
+        self.current_page = 0
+        self._update_components()
+        await interaction.response.edit_message(embed=self.make_embed(), view=self)
+
+    async def _previous(self, interaction: discord.Interaction):
         self.current_page -= 1
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.pages[self.current_page], view=self)
+        self._update_components()
+        await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
-    @discord.ui.button(label="1/1", style=discord.ButtonStyle.secondary, disabled=True)
-    async def page_counter(self, interaction: discord.Interaction, button: discord.ui.Button):
-        pass
-
-    @discord.ui.button(label="次へ", style=discord.ButtonStyle.secondary)
-    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _next(self, interaction: discord.Interaction):
         self.current_page += 1
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.pages[self.current_page], view=self)
+        self._update_components()
+        await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
     async def on_timeout(self):
         if self.message:
@@ -152,7 +256,6 @@ class AchievementPaginator(discord.ui.View):
 
 
 class AchievementsCog(commands.Cog):
-
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.db_pool = None
@@ -1087,9 +1190,9 @@ class AchievementsCog(commands.Cog):
             if query in title.casefold() or query in achievement_id.casefold()
         ][:25]
 
-    @app_commands.command(name="achievement", description="このサーバーや指定メンバーの実績一覧を表示します")
+    @app_commands.command(name="achievement", description="実績や音ゲータグの獲得状況を表示します")
     @app_commands.guild_only()
-    @app_commands.describe(member="実績を見るメンバー（省略するとサーバー全体の達成状況）")
+    @app_commands.describe(member="実績・音ゲータグを見るメンバー（省略可能）")
     async def achievements(self, interaction: discord.Interaction, member: discord.Member | None = None):
         guild = interaction.guild
         if guild is None:
@@ -1112,52 +1215,76 @@ class AchievementsCog(commands.Cog):
                     SELECT messages, reactions FROM achievement_stats
                     WHERE guild_id=$1 AND user_id=$2
                 """, guild.id, member.id)
+            tag_target = member or interaction.user
+            tag_rows = await conn.fetch("""
+                SELECT tag_id FROM sakura_music_tag_unlocks
+                WHERE guild_id=$1 AND user_id=$2
+            """, guild.id, tag_target.id)
 
         server_achievers = {row["achievement_id"]: row["achievers"] for row in global_rows}
         member_unlocked = {row["achievement_id"] for row in member_rows}
-        total = len(ACHIEVEMENTS)
+        achievement_entries = []
+        for achievement_id, (title, condition, emoji) in ACHIEVEMENTS.items():
+            achievers = server_achievers.get(achievement_id, 0)
+            achieved = achievement_id in member_unlocked if member else achievers > 0
+            known = achievers > 0
+            if achieved:
+                line = (
+                    f"{emoji} 🔓 **{title}** — {condition}"
+                    if member else
+                    f"{emoji} 🏅 **{title}** — {condition}（達成者 {achievers}人）"
+                )
+            elif achievement_id == "secret_midnight" and not known:
+                line = "🕵️ 🔒 **？？？** — 条件はシークレット"
+            else:
+                line = f"{emoji} 🔒 **{title}** — 達成条件: ？？？"
+            achievement_entries.append({
+                "line": line,
+                "achieved": achieved,
+                "known": known,
+            })
+
+        achievement_fields = []
         progress = len(member_unlocked) if member else len(server_achievers)
-        chunks = list(ACHIEVEMENTS.items())
-        pages = []
-        for start in range(0, len(chunks), 10):
-            lines = []
-            for achievement_id, (title, condition, emoji) in chunks[start:start + 10]:
-                if member:
-                    is_unlocked = achievement_id in member_unlocked
-                    if not is_unlocked and achievement_id == "secret_midnight":
-                        lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
-                    elif not is_unlocked:
-                        lines.append(f"{emoji} 🔒 **{title}** — 達成条件: ？？？")
-                    else:
-                        lines.append(f"{emoji} 🔓 **{title}** — {condition}")
-                else:
-                    achievers = server_achievers.get(achievement_id, 0)
-                    if achievement_id == "secret_midnight" and not achievers:
-                        lines.append("🕵️ 🔒 **？？？** — 条件はシークレット")
-                    elif achievers:
-                        lines.append(f"{emoji} 🏅 **{title}** — {condition}（達成者 {achievers}人）")
-                    else:
-                        lines.append(f"{emoji} 🔒 **{title}** — 達成条件: ？？？")
+        achievement_fields.append(("達成数", f"{progress} / {len(ACHIEVEMENTS)}"))
+        if member:
+            achievement_fields.extend([
+                ("メッセージ", f"{stats['messages'] if stats else 0:,}件"),
+                ("リアクション", f"{stats['reactions'] if stats else 0:,}回"),
+            ])
+        achievement_dataset = {
+            "entries": achievement_entries,
+            "title": f"🏅 {member.display_name}の実績" if member else f"🏅 {guild.name}の実績",
+            "color": discord.Color.gold(),
+            "fields": achievement_fields,
+            "thumbnail": member.display_avatar.url if member else (guild.icon.url if guild.icon else None),
+        }
 
-            title = f"🏅 {member.display_name}の実績" if member else f"🏅 {guild.name}の実績"
-            embed = discord.Embed(
-                title=title,
-                description="\n".join(lines),
-                color=discord.Color.gold(),
+        unlocked_tags = {row["tag_id"] for row in tag_rows}
+        tag_entries = []
+        for tag_id, (title, condition, emoji) in MUSIC_TAGS.items():
+            achieved = tag_id in unlocked_tags
+            line = (
+                f"🔓 {emoji} **{title}** — {condition}"
+                if achieved else
+                f"🔒 {emoji} **{title}** — 未獲得"
             )
-            embed.add_field(name="達成数", value=f"{progress} / {total}", inline=True)
-            if member:
-                embed.add_field(name="メッセージ", value=f"{stats['messages'] if stats else 0:,}件", inline=True)
-                embed.add_field(name="リアクション", value=f"{stats['reactions'] if stats else 0:,}回", inline=True)
-                embed.set_thumbnail(url=member.display_avatar.url)
-            elif guild.icon:
-                embed.set_thumbnail(url=guild.icon.url)
-            page_number = len(pages) + 1
-            embed.set_footer(text=f"{page_number}/{(total + 9) // 10}ページ • 1ページ10件")
-            pages.append(embed)
+            tag_entries.append({"line": line, "achieved": achieved, "known": True})
+        music_tag_dataset = {
+            "entries": tag_entries,
+            "title": f"🎵 {tag_target.display_name}の音ゲータグ",
+            "color": discord.Color.from_rgb(255, 105, 180),
+            "fields": [("獲得数", f"{len(unlocked_tags)} / {len(MUSIC_TAGS)}")],
+            "thumbnail": tag_target.display_avatar.url,
+        }
 
-        view = AchievementPaginator(pages, interaction.user.id)
-        await interaction.response.send_message(embed=pages[0], view=view, ephemeral=True)
+        view = AchievementPaginator(
+            {"achievements": achievement_dataset, "music_tags": music_tag_dataset},
+            interaction.user.id,
+        )
+        await interaction.response.send_message(
+            embed=view.make_embed(), view=view, ephemeral=True
+        )
         view.message = await interaction.original_response()
 
 

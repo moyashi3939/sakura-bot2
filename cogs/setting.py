@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     achievements_enabled BOOLEAN DEFAULT FALSE,
     achievement_channel_id BIGINT,
     achievement_winner_role_id BIGINT,
+    music_tags_enabled BOOLEAN DEFAULT FALSE,
 
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -77,6 +78,8 @@ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS achievements_enabled BOOLEAN
 ALTER TABLE guild_settings ALTER COLUMN achievements_enabled SET DEFAULT FALSE;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS achievement_channel_id BIGINT;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS achievement_winner_role_id BIGINT;
+ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS music_tags_enabled BOOLEAN DEFAULT FALSE;
+ALTER TABLE guild_settings ALTER COLUMN music_tags_enabled SET DEFAULT FALSE;
 ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
 
 -- 旧 dice.py が同じテーブルに `enabled BOOLEAN NOT NULL`（デフォルト無し）を作っていた場合、
@@ -102,6 +105,7 @@ ALLOWED_COLUMNS = {
     "greetings_enabled", "calculator_enabled", "achievements_enabled",
     "achievement_channel_id",
     "achievement_winner_role_id",
+    "music_tags_enabled",
 }
 
 # /setting clear で解除できる項目: 選択肢の値 → (カラム名, 表示名)
@@ -122,6 +126,7 @@ FEATURE_COLUMNS = {
     "greetings": "greetings_enabled",
     "calculator": "calculator_enabled",
     "achievements": "achievements_enabled",
+    "music_tags": "music_tags_enabled",
 }
 
 
@@ -283,11 +288,18 @@ class SettingsCog(commands.Cog):
             "winner_role_id": settings.get("achievement_winner_role_id"),
         }
 
+    async def get_music_tag_config(self, guild_id: int) -> dict:
+        settings = await self.get_setting(guild_id) or {}
+        return {
+            "enabled": settings.get("music_tags_enabled", False) is True,
+            "channel_id": settings.get("achievement_channel_id"),
+        }
+
     # 6. 機能ON/OFF（挨拶・電卓など）
     async def is_feature_enabled(self, guild_id: int, feature: str) -> bool:
-        """未設定のサーバーでは実績機能を無効にして扱う。"""
+        """未設定のサーバーでは実績・音ゲータグ機能を無効にして扱う。"""
         column = FEATURE_COLUMNS[feature]
-        default = feature != "achievements"
+        default = feature not in {"achievements", "music_tags"}
         try:
             settings = await self.get_setting(guild_id)
         except Exception as e:
@@ -512,6 +524,36 @@ class SettingsCog(commands.Cog):
             "✅ 実績設定を更新しました。\n" + "\n".join(changes), ephemeral=True
         )
 
+    @setting_group.command(
+        name="music_tags", description="音ゲータグ機能の有効・無効を切り替えます"
+    )
+    @app_commands.describe(
+        enabled="音ゲータグ機能を有効にするか",
+    )
+    @admin_or_owner(manage_guild=True)
+    async def setting_music_tags(
+        self,
+        interaction: discord.Interaction,
+        enabled: bool | None = None,
+    ):
+        if enabled is None:
+            await interaction.response.send_message(
+                "有効または無効を指定してください。", ephemeral=True
+            )
+            return
+        if not await self._db_ready(interaction):
+            return
+        await self._upsert(
+            interaction.guild_id,
+            music_tags_enabled=enabled,
+        )
+        changes = []
+        changes.append(f"音ゲータグ機能: {'有効' if enabled else '無効'}")
+        await interaction.response.send_message(
+            "✅ 音ゲータグ設定を更新しました。\n" + "\n".join(changes),
+            ephemeral=True,
+        )
+
     # --------------------------------------------------
     # /setting features (挨拶・電卓のON/OFF)  ※ダイスは /roll
     # --------------------------------------------------
@@ -656,6 +698,7 @@ class SettingsCog(commands.Cog):
                 f"挨拶への自動返信: {onoff('greetings_enabled')}\n"
                 f"自動計算: {onoff('calculator_enabled')}\n"
                 f"実績: {onoff('achievements_enabled')}（通知先: {ch_fmt(settings.get('achievement_channel_id'))} / 1位ロール: {role_fmt(settings.get('achievement_winner_role_id'))}）\n"
+                f"音ゲータグ: {onoff('music_tags_enabled', default=False)}（通知先は実績と共通）\n"
                 "ダイス: `/roll` で切り替え"
             ),
             inline=False,
