@@ -1341,6 +1341,7 @@ class AchievementsCog(commands.Cog):
         for tag_id, (title, condition, emoji) in MUSIC_TAGS.items():
             achievers = tag_achievers.get(tag_id, 0)
             achieved = tag_id in tag_achievers
+            known = achieved if member else achievers > 0
             line = (
                 (
                     f"🔓 {emoji} **{title}** — {condition}"
@@ -1348,9 +1349,12 @@ class AchievementsCog(commands.Cog):
                     f"🏅 {emoji} **{title}** — {condition}（達成者 {achievers}人）"
                 )
                 if achieved else
-                f"🔒 {emoji} **{title}** — 未達成"
+                (
+                    f"🔒 {emoji} **{title}** — 未達成"
+                    if known else "🔒 🎼 **？？？** — 条件はシークレット"
+                )
             )
-            tag_entries.append({"line": line, "achieved": achieved, "known": True})
+            tag_entries.append({"line": line, "achieved": achieved, "known": known})
         tag_progress = sum(count > 0 for count in tag_achievers.values()) if not member else len(tag_achievers)
         music_tag_dataset = {
             "entries": tag_entries,
