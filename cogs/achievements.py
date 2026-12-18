@@ -67,6 +67,17 @@ ACHIEVEMENTS = {
     "vc_rank_elite": ("エリート通話者", "VCランクをTalker Elite（エリート通話者）にする", "⭐"),
     "vc_rank_legend": ("音の伝説", "VCランクをSound Legend（音の伝説）にする", "💎"),
     "vc_rank_master": ("声の神", "VCランクをVoice Master（声の神）にする", "🎙️"),
+    "dice_hater": ("僕らはダイスに嫌われている", "1d100でファンブル（96〜100）を2回連続で出す", "🎲"),
+    "photographer": ("写真家", "1回のメッセージで写真を10枚以上送信する", "📸"),
+    "minimalist": ("ミニマリスト", "2文字以内のメッセージを送信する", "✂️"),
+    "ah": ("あ！", "「あ」と送信する", "❗"),
+    "study_omikuji": ("何やってるんですか", "おみくじで5回「勉強」を引く", "📚"),
+    "pro_tweeter": ("プロツイッタラー", "140文字ちょうどのメッセージを送信する", "📝"),
+    "simultaneous_chat": ("ぽまいらｹｺｰﾝ汁w", "別のメンバーと1秒以内にメッセージを送信する", "💞"),
+    "same_text_10": ("ガッツファイヤ", "別のメンバーと10文字以上の同じ文章を送信する", "🔥"),
+    "yatta": ("ガチでおめでとう", "「やったー」を含むメッセージを送信する", "🎊"),
+    "new_year_rta": ("あけおめRTA", "1月1日0:00〜0:00:59に「あけおめ」または「あけましておめでとうございます」と送信する", "🎍"),
+    "hanshin_334": ("なんでや！阪神関係ないやろ！", "03:34・13:34・23:34に投稿する、または「334」を含める", "🐯"),
 }
 TEXT_RANK_MILESTONES = {
     5: "text_rank_bronze", 25: "text_rank_silver", 50: "text_rank_gold",
@@ -131,7 +142,7 @@ class AchievementPaginator(discord.ui.View):
             placeholder="カテゴリを選ぶ",
             options=[
                 discord.SelectOption(label="通常", value="achievements", emoji="🏅"),
-                discord.SelectOption(label="音ゲー", value="music_tags", emoji="🎵"),
+                discord.SelectOption(label="音ゲー関連実績", value="music_tags", emoji="🎵"),
             ],
             row=1,
         )
@@ -264,6 +275,8 @@ class AchievementsCog(commands.Cog):
         self.last_chat_activity: dict[tuple[int, int], datetime] = {}
         self.last_dice_result: dict[int, tuple[int, int]] = {}
         self.message_owners: dict[int, int] = {}
+        self.recent_guild_messages: dict[int, tuple[int, datetime]] = {}
+        self.recent_exact_texts: dict[tuple[int, str], tuple[int, datetime]] = {}
 
     async def cog_load(self):
         self.db_pool = await get_pool(self.bot)
@@ -277,6 +290,7 @@ class AchievementsCog(commands.Cog):
                     grass_count BIGINT NOT NULL DEFAULT 0,
                     quick_changes BIGINT NOT NULL DEFAULT 0,
                     shared_count BIGINT NOT NULL DEFAULT 0,
+                    study_omikuji_count BIGINT NOT NULL DEFAULT 0,
                     last_message_at TIMESTAMPTZ,
                     PRIMARY KEY (guild_id, user_id)
                 )
@@ -285,6 +299,7 @@ class AchievementsCog(commands.Cog):
             await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS quick_changes BIGINT NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ")
             await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS shared_count BIGINT NOT NULL DEFAULT 0")
+            await conn.execute("ALTER TABLE achievement_stats ADD COLUMN IF NOT EXISTS study_omikuji_count BIGINT NOT NULL DEFAULT 0")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS sakura_achievement_unlocks (
                     guild_id BIGINT NOT NULL,
@@ -583,11 +598,19 @@ class AchievementsCog(commands.Cog):
             """, guild_id, user_id, amount)
         return value
 
-    async def record_omikuji(self, guild_id: int, user_id: int, is_bad: bool):
+    async def record_omikuji(self, guild_id: int, user_id: int, is_bad: bool, is_study: bool = False):
         await self._record_random_streak(guild_id, user_id, "omikuji", is_bad, "unlucky_streak")
+        if is_study and await self._is_enabled(guild_id):
+            if await self._increment(guild_id, user_id, "study_omikuji_count") >= 5:
+                await self._unlock(guild_id, user_id, "study_omikuji")
 
     async def record_d100(self, guild_id: int, user_id: int, is_critical: bool):
         await self._record_random_streak(guild_id, user_id, "d100", is_critical, "lucky_streak")
+
+    async def record_d100_fumble(self, guild_id: int, user_id: int, result: int):
+        await self._record_random_streak(
+            guild_id, user_id, "d100_fumble", 96 <= result <= 100, "dice_hater"
+        )
 
     async def _record_random_streak(
         self, guild_id: int, user_id: int, kind: str, hit: bool, achievement_id: str
@@ -770,6 +793,54 @@ class AchievementsCog(commands.Cog):
         await self._record(guild_id, user_id, "message")
 
         local_time = now_utc.astimezone(ZoneInfo("Asia/Tokyo"))
+        content = message.content
+        stripped = content.strip()
+        if stripped and len(stripped) <= 2:
+            await self._unlock(guild_id, user_id, "minimalist")
+        if stripped == "あ":
+            await self._unlock(guild_id, user_id, "ah")
+        if len(content) == 140:
+            await self._unlock(guild_id, user_id, "pro_tweeter")
+        if "やったー" in content:
+            await self._unlock(guild_id, user_id, "yatta")
+
+        image_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic")
+        image_count = sum(
+            1 for attachment in message.attachments
+            if (attachment.content_type or "").startswith("image/")
+            or attachment.filename.lower().endswith(image_extensions)
+        )
+        if image_count >= 10:
+            await self._unlock(guild_id, user_id, "photographer")
+
+        previous_message = self.recent_guild_messages.get(guild_id)
+        if previous_message and previous_message[0] != user_id:
+            delay = abs((now_utc - previous_message[1]).total_seconds())
+            if delay <= 1:
+                await self._unlock(guild_id, previous_message[0], "simultaneous_chat")
+                await self._unlock(guild_id, user_id, "simultaneous_chat")
+        self.recent_guild_messages[guild_id] = (user_id, now_utc)
+
+        if len(stripped) >= 10:
+            text_key = (guild_id, stripped)
+            previous_text = self.recent_exact_texts.get(text_key)
+            if previous_text and previous_text[0] != user_id and (now_utc - previous_text[1]).total_seconds() <= 300:
+                await self._unlock(guild_id, previous_text[0], "same_text_10")
+                await self._unlock(guild_id, user_id, "same_text_10")
+            self.recent_exact_texts[text_key] = (user_id, now_utc)
+            if len(self.recent_exact_texts) > 2000:
+                cutoff = now_utc - timedelta(minutes=5)
+                self.recent_exact_texts = {
+                    key: value for key, value in self.recent_exact_texts.items()
+                    if value[1] >= cutoff
+                }
+
+        if local_time.month == 1 and local_time.day == 1 and local_time.hour == 0 and local_time.minute == 0 and local_time.second < 60 and any(
+            phrase in content for phrase in ("あけおめ", "あけましておめでとうございます")
+        ):
+            await self._unlock(guild_id, user_id, "new_year_rta")
+        if (local_time.hour in (3, 13, 23) and local_time.minute == 34) or re.search(r"334", content):
+            await self._unlock(guild_id, user_id, "hanshin_334")
         if 2 <= local_time.hour < 4:
             await self._unlock(guild_id, user_id, "night_owl")
         if 5 <= local_time.hour < 7 and "おはよう" in message.content:
@@ -1192,7 +1263,7 @@ class AchievementsCog(commands.Cog):
 
     @app_commands.command(name="achievement", description="実績や音ゲータグの獲得状況を表示します")
     @app_commands.guild_only()
-    @app_commands.describe(member="実績・音ゲータグを見るメンバー（省略可能）")
+    @app_commands.describe(member="実績・音ゲー関連実績を見るメンバー（省略するとサーバー全体）")
     async def achievements(self, interaction: discord.Interaction, member: discord.Member | None = None):
         guild = interaction.guild
         if guild is None:
@@ -1215,11 +1286,16 @@ class AchievementsCog(commands.Cog):
                     SELECT messages, reactions FROM achievement_stats
                     WHERE guild_id=$1 AND user_id=$2
                 """, guild.id, member.id)
-            tag_target = member or interaction.user
-            tag_rows = await conn.fetch("""
-                SELECT tag_id FROM sakura_music_tag_unlocks
-                WHERE guild_id=$1 AND user_id=$2
-            """, guild.id, tag_target.id)
+            if member:
+                tag_rows = await conn.fetch("""
+                    SELECT tag_id, 0 AS achievers FROM sakura_music_tag_unlocks
+                    WHERE guild_id=$1 AND user_id=$2
+                """, guild.id, member.id)
+            else:
+                tag_rows = await conn.fetch("""
+                    SELECT tag_id, COUNT(*) AS achievers FROM sakura_music_tag_unlocks
+                    WHERE guild_id=$1 GROUP BY tag_id
+                """, guild.id)
 
         server_achievers = {row["achievement_id"]: row["achievers"] for row in global_rows}
         member_unlocked = {row["achievement_id"] for row in member_rows}
@@ -1260,22 +1336,31 @@ class AchievementsCog(commands.Cog):
             "thumbnail": member.display_avatar.url if member else (guild.icon.url if guild.icon else None),
         }
 
-        unlocked_tags = {row["tag_id"] for row in tag_rows}
+        tag_achievers = {row["tag_id"]: row["achievers"] for row in tag_rows}
         tag_entries = []
         for tag_id, (title, condition, emoji) in MUSIC_TAGS.items():
-            achieved = tag_id in unlocked_tags
+            achievers = tag_achievers.get(tag_id, 0)
+            achieved = tag_id in tag_achievers
             line = (
-                f"🔓 {emoji} **{title}** — {condition}"
+                (
+                    f"🔓 {emoji} **{title}** — {condition}"
+                    if member else
+                    f"🏅 {emoji} **{title}** — {condition}（達成者 {achievers}人）"
+                )
                 if achieved else
-                f"🔒 {emoji} **{title}** — 未獲得"
+                f"🔒 {emoji} **{title}** — 未達成"
             )
             tag_entries.append({"line": line, "achieved": achieved, "known": True})
+        tag_progress = sum(count > 0 for count in tag_achievers.values()) if not member else len(tag_achievers)
         music_tag_dataset = {
             "entries": tag_entries,
-            "title": f"🎵 {tag_target.display_name}の音ゲータグ",
+            "title": (
+                f"🎵 {member.display_name}の音ゲー関連実績"
+                if member else f"🎵 {guild.name}の音ゲー関連実績"
+            ),
             "color": discord.Color.from_rgb(255, 105, 180),
-            "fields": [("獲得数", f"{len(unlocked_tags)} / {len(MUSIC_TAGS)}")],
-            "thumbnail": tag_target.display_avatar.url,
+            "fields": [("達成数", f"{tag_progress} / {len(MUSIC_TAGS)}")],
+            "thumbnail": member.display_avatar.url if member else (guild.icon.url if guild.icon else None),
         }
 
         view = AchievementPaginator(

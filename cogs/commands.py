@@ -106,7 +106,9 @@ class CommandsCog(commands.Cog):
             achievement_cog = self.bot.get_cog("AchievementsCog")
             if achievement_cog:
                 await achievement_cog.record_omikuji(
-                    interaction.guild_id, interaction.user.id, result.startswith("大凶")
+                    interaction.guild_id,
+                    interaction.user.id,
+                    result.startswith("大凶"), result.startswith("勉強")
                 )
         await interaction.response.send_message(f"{interaction.user.mention} さんの今日の運勢は... **{result}** です！")
 

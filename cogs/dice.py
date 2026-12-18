@@ -166,6 +166,7 @@ class Dice(commands.Cog):
             achievement_cog = self.bot.get_cog("AchievementsCog")
             if achievement_cog:
                 await achievement_cog.record_d100(message.guild.id, message.author.id, val <= 5)
+                await achievement_cog.record_d100_fumble(message.guild.id, message.author.id, val)
             desc, color = self._eval_coc6(val, target, memo)
             await self._send_result(message, desc, is_secret, color)
             if achievement_cog:
@@ -224,6 +225,9 @@ class Dice(commands.Cog):
                     if achievement_cog:
                         await achievement_cog.record_d100(
                             message.guild.id, message.author.id, results[0] <= 5
+                        )
+                        await achievement_cog.record_d100_fumble(
+                            message.guild.id, message.author.id, results[0]
                         )
 
                 if count > 1:
