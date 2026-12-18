@@ -1341,7 +1341,8 @@ class AchievementsCog(commands.Cog):
         for tag_id, (title, condition, emoji) in MUSIC_TAGS.items():
             achievers = tag_achievers.get(tag_id, 0)
             achieved = tag_id in tag_achievers
-            known = achieved if member else achievers > 0
+            is_hidden_tag = tag_id == "folern_full"
+            known = (achieved if member else achievers > 0) if is_hidden_tag else True
             line = (
                 (
                     f"🔓 {emoji} **{title}** — {condition}"
@@ -1349,10 +1350,9 @@ class AchievementsCog(commands.Cog):
                     f"🏅 {emoji} **{title}** — {condition}（達成者 {achievers}人）"
                 )
                 if achieved else
-                (
-                    f"🔒 {emoji} **{title}** — 未達成"
-                    if known else "🔒 🎼 **？？？** — 条件はシークレット"
-                )
+                f"🔒 🎼 **？？？** — 条件はシークレット"
+                if is_hidden_tag and not known else
+                f"🔒 {emoji} **{title}** — 未達成"
             )
             tag_entries.append({"line": line, "achieved": achieved, "known": known})
         tag_progress = sum(count > 0 for count in tag_achievers.values()) if not member else len(tag_achievers)
